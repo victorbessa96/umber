@@ -2607,6 +2607,69 @@ fn parse_functional_rgba(raw: &str) -> Option<([u8; 3], f32)> {
     Some((rgb, alpha))
 }
 
+/// CSS Color 3 §4.2.4 HSL: signed finite hue with wraparound, clipped
+/// percentage saturation/lightness, and the W3C conversion algorithm.
+fn parse_hsl_components(components: &[&str]) -> Option<(f64, f64, f64)> {
+    if components.len() != 3 {
+        return None;
+    }
+    let hue = trim_css_whitespace(components.first()?);
+    if !valid_alpha_number(hue) {
+        return None;
+    }
+    let hue = hue.parse::<f64>().ok()?;
+    if !hue.is_finite() {
+        return None;
+    }
+    let hue = ((hue % 360.0) + 360.0) % 360.0;
+    let mut sl = [0.0; 2];
+    for (component, slot) in components[1..].iter().zip(&mut sl) {
+        let component = trim_css_whitespace(component);
+        let number = component.strip_suffix('%')?;
+        if !valid_alpha_number(number) {
+            return None;
+        }
+        let value = number.parse::<f64>().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
+        *slot = value.clamp(0.0, 100.0) / 100.0;
+    }
+    Some((hue, sl[0], sl[1]))
+}
+
+fn hsl_to_rgb(hue: f64, saturation: f64, lightness: f64) -> [u8; 3] {
+    let channel = |n: f64| {
+        let k = (n + hue / 30.0) % 12.0;
+        let a = saturation * lightness.min(1.0 - lightness);
+        lightness - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)
+    };
+    [channel(0.0), channel(8.0), channel(4.0)]
+        .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+fn parse_functional_hsl(raw: &str) -> Option<[u8; 3]> {
+    if raw.len() < 5 || !raw.as_bytes()[..4].eq_ignore_ascii_case(b"hsl(") || !raw.ends_with(')') {
+        return None;
+    }
+    let components: Vec<&str> = raw.get(4..raw.len() - 1)?.split(',').collect();
+    let (hue, saturation, lightness) = parse_hsl_components(&components)?;
+    Some(hsl_to_rgb(hue, saturation, lightness))
+}
+
+fn parse_functional_hsla(raw: &str) -> Option<([u8; 3], f32)> {
+    if raw.len() < 6 || !raw.as_bytes()[..5].eq_ignore_ascii_case(b"hsla(") || !raw.ends_with(')') {
+        return None;
+    }
+    let components: Vec<&str> = raw.get(5..raw.len() - 1)?.split(',').collect();
+    if components.len() != 4 {
+        return None;
+    }
+    let (hue, saturation, lightness) = parse_hsl_components(&components[..3])?;
+    let alpha = parse_alpha_component(components[3])?;
+    Some((hsl_to_rgb(hue, saturation, lightness), alpha))
+}
+
 fn parse_svg_color(raw: &str, key: &str) -> Result<Option<ParsedPaint>, SvgError> {
     let raw = raw.trim();
     if raw == "none" {
@@ -2615,6 +2678,12 @@ fn parse_svg_color(raw: &str, key: &str) -> Result<Option<ParsedPaint>, SvgError
     let Some(hex) = raw.strip_prefix('#') else {
         if let Some((rgb, alpha)) = parse_functional_rgba(raw) {
             return Ok(Some(ParsedPaint { rgb, alpha }));
+        }
+        if let Some((rgb, alpha)) = parse_functional_hsla(raw) {
+            return Ok(Some(ParsedPaint { rgb, alpha }));
+        }
+        if let Some(rgb) = parse_functional_hsl(raw) {
+            return Ok(Some(ParsedPaint { rgb, alpha: 1.0 }));
         }
         return parse_functional_rgb(raw)
             .map(|rgb| ParsedPaint { rgb, alpha: 1.0 })

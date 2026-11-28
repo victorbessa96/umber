@@ -2,7 +2,7 @@
 
 ## CURRENT STATE (rewrite this block on every claim or landing)
 
-**Updated 2026-11-28:** UDIM continuity implementation `0bb39011` is committed and pushed to origin/master. Full paint 221/221, full app 939 bin + every integration target zero failures, strict paint/app clippy clean, scorecard 3,366. Independent review `deleg_5b0a2f6b` returned SHIP. Requirements/parity/ROADMAP/STATE/queue row 634 are landed. Targeted CI `46178550560` completed SUCCESS on Ubuntu and Windows; all six new tests executed and passed on each platform. Final CI-evidence docs and origin read-back are the only remaining closeout steps.
+**Updated 2026-11-28:** bounded HSL design `0f00b113` is implemented under `razul-svg-hsl`. Hue wraps with `((h % 360) + 360) % 360`, saturation/lightness clip as percentages, conversion follows the W3C reference algorithm with nearest-byte sRGB, and `hsla` shares the existing alpha/opacity path. Five focused tests GREEN, full core 364/364, full app 939 bin + every integration target zero failures, strict core clippy clean, scorecard 3,371. Independent review `deleg_b453f539` returned SHIP. Implementation commit/push and targeted CI with `test_filter=functional_hsl` are next.
 
 
 ## Historical coordination snapshots (append-only; not current status)

@@ -24,6 +24,10 @@ partner."
 
 The full-project audit is closed across all five lenses, including the restored platform lens; `d8cce8cb` records the closeout and packaging run `46137587286` is green with lint, AppImage, and payload-integrity proof. UDIM cross-tile stroke continuity is landed at `0bb39011` on approved design `a4e98749`: original events condition in a frozen start-tile + channel-density frame without a transition reset, dabs route across the pointer's previous/current tile with density-scaled radius, mirrors keep tile-local conditioning, and same-frame output stays byte-identical. Full `umber-paint` is 221/221, full `umber-app` is 939 bin tests plus every integration target with zero failures, strict paint/app clippy is clean, and independent review `deleg_5b0a2f6b` returned SHIP. Targeted CI `46178550560` succeeded on Ubuntu and Windows, with all six new tests executed on each platform. Report: `docs/loop/kill-reports/2026-11-28-udim-stroke-continuity.md`.
 
+## Current vector hardening (2026-11-28)
+
+Bounded CSS Color 3 `hsl()`/`hsla()` support is implemented on design `0f00b113`. Hue wraps with `((h % 360) + 360) % 360`, saturation/lightness clip as percentages, conversion follows the W3C reference algorithm with nearest-byte sRGB, and `hsla` shares the existing alpha/opacity path. Five regressions cover reference colors, fractional HSL, alpha/opacity, clipping/refusals, and canonical hex roundtrip. Full core is 364/364, full app is 939 bin tests plus every integration target with zero failures, strict core clippy is clean, and independent review `deleg_b453f539` returned SHIP. Report: `docs/loop/kill-reports/2026-11-28-svg-hsl.md`.
+
 ## Current vector wave (2026-11-21)
 
 K8i CSS2 functional RGB editable-vector import is landed at `0e543038`, with brief

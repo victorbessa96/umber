@@ -2233,6 +2233,89 @@ mod tests {
     }
 
     #[test]
+    fn functional_hsl_matches_css_reference_colors() {
+        for (paint, expected) in [
+            ("hsl(0,100%,50%)", [255, 0, 0]),
+            ("hsl(120,100%,50%)", [0, 255, 0]),
+            ("hsl(120,100%,25%)", [0, 128, 0]),
+            ("hsl(120,100%,75%)", [128, 255, 128]),
+            ("hsl(180,100%,50%)", [0, 255, 255]),
+            ("hsl(300,100%,50%)", [255, 0, 255]),
+            ("hsl(480,100%,50%)", [0, 255, 0]),
+            ("hsl(-120,100%,50%)", [0, 0, 255]),
+        ] {
+            let shape = import_functional_fill(paint).expect("accepted CSS HSL paint");
+            assert_eq!(
+                shape.fill,
+                [expected[0], expected[1], expected[2], 255],
+                "{paint}"
+            );
+        }
+    }
+
+    #[test]
+    fn functional_hsl_handles_fractional_lightness_and_saturation() {
+        let shape = import_functional_fill("hsl(0,50%,50%)").expect("fractional HSL");
+        assert_eq!(shape.fill, [191, 64, 64, 255]);
+    }
+
+    #[test]
+    fn functional_hsla_composes_alpha_and_opacity() {
+        let svg = br##"<svg width="1" height="1" style="fill:hsla(120,100%,50%,0.5); fill-opacity:0.5; stroke:hsla(0,100%,50%,50%)" stroke-opacity="0.5" stroke-width="1"><path d="M0 0 L1 0 L1 1 Z"/></svg>"##;
+        let params = import_svg(svg).expect("hsla fill and stroke");
+        assert_eq!(params.shape.fill, [0, 255, 0, 64]);
+        assert_eq!(
+            params.shape.stroke.expect("hsla stroke").color,
+            [255, 0, 0, 64]
+        );
+    }
+
+    #[test]
+    fn functional_hsl_clips_percentages_and_rejects_bad_syntax() {
+        for (paint, expected) in [
+            ("hsl(0,-20%,50%)", [128, 128, 128, 255]),
+            ("hsl(0,100%,150%)", [255, 255, 255, 255]),
+            ("hsl(0,100%,-10%)", [0, 0, 0, 255]),
+        ] {
+            let shape = import_functional_fill(paint).expect("clipped HSL");
+            assert_eq!(shape.fill, expected, "{paint}");
+        }
+        for paint in [
+            "hsl()",
+            "hsl(0,100,50%)",
+            "hsl(0deg,100%,50%)",
+            "hsl(0 100% 50%)",
+            "hsl(0 100% 50% / 0.5)",
+            "hsl(NaN,100%,50%)",
+            "hsl(inf,100%,50%)",
+            "hsl(1e2,100%,50%)",
+            "hsla(0,100%,50%,NaN)",
+            "hsla(0,100%,50%,1e-1)",
+        ] {
+            let error = import_functional_fill(paint).expect_err("invalid HSL must refuse");
+            assert!(
+                matches!(error, crate::svg::SvgError::Unsupported { ref what } if what.contains("fill paint")),
+                "{paint}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn functional_hsl_round_trips_through_editable_import_export() {
+        let svg = br##"<svg width="1" height="1"><path fill="hsl(240,100%,50%)" stroke="hsl(0,100%,50%)" stroke-width="1" d="M0 0 L1 0 L1 1 Z"/></svg>"##;
+        let params = import_svg(svg).expect("HSL import");
+        let exported = export_svg(&params.shape).expect("canonical HSL export");
+        assert!(exported.contains("fill=\"#0000FF\""), "{exported}");
+        assert!(exported.contains("stroke=\"#FF0000\""), "{exported}");
+        assert!(!exported.contains("hsl("), "{exported}");
+        let imported = import_svg(exported.as_bytes()).expect("canonical HSL import");
+        assert_eq!(
+            export_svg(&imported.shape).expect("canonical HSL re-export"),
+            exported
+        );
+    }
+
+    #[test]
     fn functional_rgb_basic_shapes_use_the_same_paint_entry_point() {
         let svg = br##"<svg width="2" height="2"><rect width="2" height="2" fill="rgb(9,10,11)" stroke="rgb(12,13,14)" stroke-width="1"/></svg>"##;
         let params = import_svg(svg).expect("basic-shape functional RGB");
@@ -2268,7 +2351,6 @@ mod tests {
             "rgb(+,2,3)",
             "rgb(-,2,3)",
             "rgb(１,2,3)",
-            "hsl(0,100%,50%)",
             "red",
             "currentColor",
         ] {
