@@ -3,7 +3,7 @@
 - Lock: `razul-udim-continuity`.
 - Approved design and plan: `a4e98749`.
 - Implementation review `deleg_5b0a2f6b`: **SHIP — zero findings**.
-- Commit/push/current-tip CI: not yet claimed.
+- Implementation `0bb39011` is committed and pushed to origin/master. Targeted CI `46178550560` completed **SUCCESS** on Ubuntu and Windows; all six new tests executed and passed on both platforms.
 
 ## Outcome
 
@@ -39,5 +39,5 @@ The first unrestricted per-dab mirror routing produced phantom intermediate UDIM
 ## Honest boundaries
 
 - Independent review `deleg_5b0a2f6b`: **SHIP**, zero concrete defects. Two non-blocking observations only: the intentional previous/current bound and a harmless same-frame inverse calculation.
-- Commit/push/targeted Ubuntu/Windows CI: not yet claimed.
+- Commit/push: `0bb39011` is origin-verified. Targeted Ubuntu/Windows CI `46178550560` is **SUCCESS**, with all six new tests executed on each platform.
 - No deferred stroke buffer, new GPU pass, file-format change, mixed-density symmetry redesign, or release/tag action is included.

@@ -2,7 +2,7 @@
 
 ## CURRENT STATE (rewrite this block on every claim or landing)
 
-**Updated 2026-11-28:** the full-project audit is closed across all five lenses, with platform closeout `d8cce8cb` and packaging run `46137587286` green. UDIM continuity design `a4e98749` is implemented under `razul-udim-continuity`: original events condition in a frozen start-tile + channel-density frame without a transition reset, dabs route across the pointer's previous/current tile with density-scaled radius, mirrors retain tile-local conditioning, and finish tails use the same frame conversion. Full paint 221/221, full app 939 bin + every integration target zero failures, strict paint/app clippy clean, scorecard 3,366. Independent review `deleg_5b0a2f6b` returned SHIP. Requirements/parity/ROADMAP/STATE/queue row 634 and final commit/push/targeted CI are the remaining landing steps.
+**Updated 2026-11-28:** UDIM continuity implementation `0bb39011` is committed and pushed to origin/master. Full paint 221/221, full app 939 bin + every integration target zero failures, strict paint/app clippy clean, scorecard 3,366. Independent review `deleg_5b0a2f6b` returned SHIP. Requirements/parity/ROADMAP/STATE/queue row 634 are landed. Targeted CI `46178550560` completed SUCCESS on Ubuntu and Windows; all six new tests executed and passed on each platform. Final CI-evidence docs and origin read-back are the only remaining closeout steps.
 
 
 ## Historical coordination snapshots (append-only; not current status)

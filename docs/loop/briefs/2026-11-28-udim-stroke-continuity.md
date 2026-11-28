@@ -1,6 +1,6 @@
 # UDIM cross-tile stroke continuity — frozen-frame design
 
-- Status: IMPLEMENTED 2026-11-28; independent review `deleg_5b0a2f6b` SHIP; landing pending.
+- Status: LANDED `0bb39011`; independent review `deleg_5b0a2f6b` SHIP; targeted CI `46178550560` SUCCESS.
 - Lock: `razul-udim-continuity`.
 - Requirements: `docs/specs/requirements.md` rows at `:29` and `:44`.
 - Current boundary: `paint_state.rs:26-29,6000-6014` resets the conditioner whenever the original event changes tile.
