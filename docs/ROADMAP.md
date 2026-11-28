@@ -26,7 +26,7 @@ The full-project audit is closed across all five lenses, including the restored 
 
 ## Current vector hardening (2026-11-28)
 
-Bounded CSS Color 3 `hsl()`/`hsla()` support is implemented on design `0f00b113`. Hue wraps with `((h % 360) + 360) % 360`, saturation/lightness clip as percentages, conversion follows the W3C reference algorithm with nearest-byte sRGB, and `hsla` shares the existing alpha/opacity path. Five regressions cover reference colors, fractional HSL, alpha/opacity, clipping/refusals, and canonical hex roundtrip. Full core is 364/364, full app is 939 bin tests plus every integration target with zero failures, strict core clippy is clean, and independent review `deleg_b453f539` returned SHIP. Report: `docs/loop/kill-reports/2026-11-28-svg-hsl.md`.
+Bounded CSS Color 3 `hsl()`/`hsla()` support is landed at `1f337de7` on design `0f00b113`. Hue wraps with `((h % 360) + 360) % 360`, saturation/lightness clip as percentages, conversion follows the W3C reference algorithm with nearest-byte sRGB, and `hsla` shares the existing alpha/opacity path. Five regressions cover reference colors, fractional HSL, alpha/opacity, clipping/refusals, and canonical hex roundtrip. Full core is 364/364, full app is 939 bin tests plus every integration target with zero failures, strict core clippy is clean, and independent review `deleg_b453f539` returned SHIP. Targeted CI `46193656608` succeeded on Ubuntu and Windows, with all five HSL tests executed on each platform. Report: `docs/loop/kill-reports/2026-11-28-svg-hsl.md`.
 
 ## Current vector wave (2026-11-21)
 

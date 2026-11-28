@@ -1,6 +1,6 @@
 # SVG CSS HSL functional colors — bounded design
 
-- Status: IMPLEMENTED 2026-11-28; independent review `deleg_b453f539` SHIP; landing pending.
+- Status: LANDED `1f337de7`; independent review `deleg_b453f539` SHIP; targeted CI `46193656608` SUCCESS.
 - Lock: `razul-svg-hsl`.
 - Base: K8i functional RGB/RGBA parser and tests in `crates/umber-core/src/svg.rs:2467-2624`.
 - Normative source: CSS Color Module Level 3 §4.2.4 HSL color values, including hue wraparound and the `hslToRgb` reference algorithm.

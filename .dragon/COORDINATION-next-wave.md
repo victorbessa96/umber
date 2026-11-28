@@ -2,7 +2,7 @@
 
 ## CURRENT STATE (rewrite this block on every claim or landing)
 
-**Updated 2026-11-28:** bounded HSL design `0f00b113` is implemented under `razul-svg-hsl`. Hue wraps with `((h % 360) + 360) % 360`, saturation/lightness clip as percentages, conversion follows the W3C reference algorithm with nearest-byte sRGB, and `hsla` shares the existing alpha/opacity path. Five focused tests GREEN, full core 364/364, full app 939 bin + every integration target zero failures, strict core clippy clean, scorecard 3,371. Independent review `deleg_b453f539` returned SHIP. Implementation commit/push and targeted CI with `test_filter=functional_hsl` are next.
+**Updated 2026-11-28:** bounded HSL implementation `1f337de7` is committed and pushed to origin/master. Five focused tests GREEN, full core 364/364, full app 939 bin + every integration target zero failures, strict core clippy clean, scorecard 3,371. Independent review `deleg_b453f539` returned SHIP. Targeted CI `46193656608` completed SUCCESS on Ubuntu and Windows; all five HSL tests executed and passed on each platform. Final CI-evidence docs and origin read-back are the only remaining closeout steps.
 
 
 ## Historical coordination snapshots (append-only; not current status)
