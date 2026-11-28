@@ -71,15 +71,24 @@ existing test passes unchanged; the tile map has exactly one entry).
 6. **Paint routing**: a pointer event at UV (1.2, 0.5) lands in
    tile 1002's PaintTarget (the staged batch's target assert).
 
-## The honest v1 boundary
+## Cross-tile stroke continuity (2026-11-28)
 
-Cross-tile stroke continuity (a stroke dragging across a tile seam
-paints both) is §2's P1 row and this design's named follow-up — v1
-routes per-event to the event's tile. The seam-graph work (wave-4's
-SeamGraph) extends naturally: tile seams are seam edges whose
-correspondence crosses tiles — the mirror math already handles
-island correspondence; the tile case reuses it with the tile-offset
-UV shift. Not built here; the design holds the slot.
+The named follow-up is implemented by the approved frozen-frame design
+(`docs/loop/briefs/2026-11-28-udim-stroke-continuity.md`, `a4e98749`).
+Original events condition in one start-tile + active-channel-density
+frame, so a tile transition no longer resets smoothing or residual
+spacing. Conditioned dabs inverse-map to global UV and route only across
+the pointer's previous/current tile; same-frame dabs skip the float round
+trip and preserve single-tile output bit-for-bit. Target-group radius
+scales by `target_tpv / frame_tpv`, preserving UV footprint across mixed
+densities.
+
+Seam mirrors retain their own tile-local conditioning and direct staging,
+so distant UV islands cannot create intermediate tiles or dabs. Finish
+tails use the same frame conversion into the active target. Regression
+coverage pins frame round-trip, same-frame identity, exact crossing
+spacing, non-exact no-reseed, mixed-density footprint, Drag Dot finish,
+and the existing mirror paths.
 
 ## Build order
 

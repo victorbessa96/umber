@@ -20,9 +20,9 @@ partner."
 
 ---
 
-## Current hardening wave (2026-11-26)
+## Current hardening wave (2026-11-28)
 
-GPU and Windows CI hardening is landed and two-platform CI verified at `c14d1baf`. Run `45829837272` succeeded on Ubuntu `139943504609` including GPU and E2E and Windows `139943504498` including tests, WinInk, and release smoke. Both exact regressions 1/0 each, full app 1,284/0 across 11 suites, workspace clippy/static gates GREEN, and independent DeepSeek review SHIP with no findings. Worktree and lock registry are clear. Only the full-project audit delta remains before a renewed code-ready claim. The complete dependency/gate map is `docs/loop/next-steps-2026-11-23.md`.
+The full-project audit is closed across all five lenses, including the restored platform lens; `d8cce8cb` records the closeout and packaging run `46137587286` is green with lint, AppImage, and payload-integrity proof. UDIM cross-tile stroke continuity is built on approved design `a4e98749`: original events condition in a frozen start-tile + channel-density frame without a transition reset, dabs route across the pointer's previous/current tile with density-scaled radius, mirrors keep tile-local conditioning, and same-frame output stays byte-identical. Full `umber-paint` is 221/221, full `umber-app` is 939 bin tests plus every integration target with zero failures, strict paint/app clippy is clean, and independent review `deleg_5b0a2f6b` returned SHIP. Report: `docs/loop/kill-reports/2026-11-28-udim-stroke-continuity.md`.
 
 ## Current vector wave (2026-11-21)
 

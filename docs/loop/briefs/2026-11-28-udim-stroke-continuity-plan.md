@@ -27,8 +27,8 @@
 1. Add failing `tile_crossing_preserves_exact_input_spacing` using a real two-tile mesh and exact input. Assert global-UV continuity and both target tiles.
 2. Add failing `tile_crossing_does_not_reseed_smoothing` using non-exact input.
 3. Capture `StrokeFrame` after stroke acceptance in `begin_stroke_styled`, using the start tile and its active-channel density.
-4. Convert original and mirror UVs into that frame before `conditioner.push`. Remove only the transition reset; keep active-tile view routing and `ensure_tile` behavior.
-5. Group conditioned dabs by each dab's global-UV target, call `ensure_tile` for every dab-selected target, and call the existing target-local staging hook with converted dabs and the group's scaled radius argument. Same-frame groups bypass conversion.
+4. Convert original UVs into that frame before `conditioner.push`; mirrors keep their own tile-local conditioning and direct staging. Remove only the original-event transition reset; keep active-tile view routing and `ensure_tile` behavior.
+5. Group original conditioned dabs by each dab's global-UV target, limited to the pointer's previous/current tile, call `ensure_tile` for every dab-selected target, and call the existing target-local staging hook with converted dabs and the group's scaled radius argument. Same-frame groups bypass conversion.
 6. Re-run both focused tests GREEN, then existing UDIM and seam tests.
 
 ### Task 3: Pin mixed-density geometry
@@ -58,6 +58,10 @@
 5. Write `docs/loop/kill-reports/2026-11-28-udim-stroke-continuity.md` with RED/GREEN evidence, review verdict, and CI boundaries.
 6. Commit path-limited with `.dragon/dcommit.py`, release the lock, push through `scripts/safe-push.py`, and verify `origin/master`.
 7. Run targeted Ubuntu/Windows CI for the new continuity tests and inspect logs for nonzero execution.
+
+### Implementation refinement discovered during TDD
+
+Unrestricted mirror dab routing was rejected by real mirror tests. Final behavior: original events use the frozen frame and previous/current-tile dab routing; mirrors keep their own tile-local conditioning and direct staging; finish tails use the frozen conversion into the active target. This preserves the original goal while preventing phantom tiles, huge dirty regions, and mirror-island dab explosions.
 
 ### Non-goals
 

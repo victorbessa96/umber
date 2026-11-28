@@ -1,6 +1,6 @@
 # UDIM cross-tile stroke continuity — frozen-frame design
 
-- Status: APPROVED 2026-11-28; implementation pending.
+- Status: IMPLEMENTED 2026-11-28; independent review `deleg_5b0a2f6b` SHIP; landing pending.
 - Lock: `razul-udim-continuity`.
 - Requirements: `docs/specs/requirements.md` rows at `:29` and `:44`.
 - Current boundary: `paint_state.rs:26-29,6000-6014` resets the conditioner whenever the original event changes tile.
@@ -25,12 +25,12 @@ StrokeFrame {
 
 For the rest of that stroke:
 
-1. Convert every original and seam-mirror UV into the frozen frame with the existing `local_texel` rule.
-2. Feed those coordinates to the existing `StrokeConditioner` without resetting on a tile transition.
+1. Convert every **original** UV into the frozen frame with the existing `local_texel` rule. Seam mirrors keep their own tile-local conditioning and direct staging.
+2. Feed original-event coordinates to the existing `StrokeConditioner` without resetting on a tile transition.
 3. Convert each conditioned `DabPlan` position back to global UV using the exact inverse of `local_texel`.
-4. Route each dab by its own global UV, not by the pointer event's current tile. This matters when the smoothed dab path crosses a boundary before the raw pointer does.
+4. Route each original dab by its own global UV, but only into the pointer's previous or current tile. Other tiles keep the current pointer target, preventing mirror-return jumps from creating intermediate tiles. This matters when the smoothed dab path crosses a boundary before the raw pointer does.
 5. Convert the dab position into its target tile's local frame and scale that target group's separate radius argument by `target_tpv / frame_tpv`, preserving the physical UV footprint and overlap across mixed-density tiles. `DabPlan` carries position/style, not radius.
-6. Group converted dabs by target tile in deterministic `BTreeMap` order, call `ensure_tile` for each dab-selected target, and pass each group plus its scaled radius argument through the existing mask, wash, symmetry, retouch, undo-capture, and paint-staging path.
+6. Group original-event dabs by target tile in deterministic `BTreeMap` order, limited to the pointer's previous/current tile, call `ensure_tile` for each dab-selected target, and pass each group plus its scaled radius argument through the existing mask, wash, symmetry, retouch, undo-capture, and paint-staging path. Mirrors use their own direct target-local path.
 
 The active tile still follows the original pointer for the view and target selection. It no longer controls the conditioner reset.
 
@@ -61,8 +61,8 @@ The frozen frame changes the paint-state coordinate contract, not the brush cond
 3. **Continuous smoothing:** non-exact strokes keep filter/lazy history across the transition; the first event on the new tile is not treated as a new seed.
 4. **Dab-owned routing:** a smoothed dab is routed by its own global UV, so the conditioned path, not the raw pointer, decides which target receives it.
 5. **Mixed density:** positions preserve global UV and radii scale by the density ratio. A frame at 256 texels/UV targeting 512 texels/UV doubles the dab radius in target texels while preserving its UV footprint.
-6. **Mirrors:** original and seam-mirror UVs use the same frozen conditioner frame. Mirror expansion still does not move the active tile and retains its existing recursion and symmetry boundaries.
-7. **Finish path:** `conditioner.finish()` output uses the same conversion and per-dab routing as live events, including Drag Dot.
+6. **Mirrors:** seam-mirror UVs keep their own tile-local conditioning and direct staging. Mirror expansion still does not move the active tile and retains its existing recursion and symmetry boundaries; distant islands cannot create intermediate tiles or dabs.
+7. **Finish path:** `conditioner.finish()` output uses the same frozen conversion into the active target, including Drag Dot.
 8. **Determinism:** target groups use `BTreeMap`; same-frame dabs keep their original order, and target-local hooks keep their current per-group order.
 9. **No format changes:** project files, sidecars, exported images, schemas, and persisted settings are untouched.
 
@@ -90,6 +90,16 @@ Existing symmetry transforms are snapshotted at the start tile's density and app
 - `cargo clippy -p umber-app --all-targets -- -D warnings` and `cargo test -p umber-app` before landing.
 - Independent bounded review of coordinate math, routing, hook ordering, single-tile identity, and test honesty.
 - Targeted Ubuntu/Windows CI for the new continuity tests; no unfiltered full-matrix claim without the corresponding run evidence.
+
+## Implementation refinement after the full-suite mirror oracle
+
+The first unrestricted interpretation routed every mirror dab by its own global UV. Existing mirror tests exposed two defects: a mirror island many UV units away created every intermediate UDIM tile, and conditioning that jump in the primary frame produced 33,023 dabs and a wgpu OOM. The landed routing rule is narrower:
+
+- **Original events** use the frozen start frame and dab-owned routing only across the pointer's previous/current tile.
+- **Seam mirrors** keep their own tile-local conditioning and direct staging, exactly preventing the island-jump allocation/dab explosion.
+- **Finish tails** use the frozen conversion but keep the active target, matching the established finish lifecycle.
+
+This is the approved frozen-frame architecture applied only to the original pointer path, not a deferred buffer or a new mirror conditioner. The complete paint suite passes 221/221 and the full app battery passes 939 bin tests plus every integration target.
 
 ## Non-goals
 

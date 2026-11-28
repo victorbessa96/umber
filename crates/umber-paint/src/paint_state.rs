@@ -23,10 +23,12 @@
 //! is live only once a multi-tile mesh is handed over via
 //! [`PaintState::set_mesh`]; without a mesh, or with a single-tile mesh,
 //! everything routes to tile 1001 — the pre-UDIM behavior,
-//! byte-identical. V1 boundary (the design's named follow-up): routing is
-//! per-event, so a stroke dragging across a tile seam paints each event
-//! into the tile under the pointer; there is no cross-tile stroke
-//! continuity.
+//! byte-identical. Original events condition in a frozen start-tile +
+//! active-channel-density frame, so tile transitions no longer reseed
+//! smoothing or spacing. Conditioned dabs inverse-map to global UV and
+//! route only across the pointer's previous/current tile; mirrors retain
+//! their own tile-local conditioning and direct staging, so distant UV
+//! islands cannot create intermediate tiles or dabs.
 //!
 //! Retouch tools (docs/specs/smudge-clone-design.md; the eraser is §2's P0
 //! row): with a smudge, clone or eraser [`BrushTool`] active, the
@@ -1314,6 +1316,9 @@ pub struct PaintState {
     /// The tile the last original (non-mirror) event routed to; always a
     /// key of `targets`.
     active_tile: u16,
+    /// The start tile and active-channel density conditioning every event
+    /// and seam mirror in the live stroke. `None` outside a stroke.
+    stroke_frame: Option<StrokeFrame>,
     /// The channel new strokes paint (the Texture Sets panel's future
     /// channel combo edits this — [`Self::set_active_channel`], mirroring
     /// [`Self::set_active_set`]). [`BASE_COLOR_CHANNEL`] by default.
@@ -1664,6 +1669,7 @@ impl PaintState {
             stack_compositor,
             plane_hard_cap_bytes: PLANE_HARD_CAP_BYTES,
             active_tile: FIRST_TILE,
+            stroke_frame: None,
             active_channel: BASE_COLOR_CHANNEL.to_string(),
             stroke_channel: BASE_COLOR_CHANNEL.to_string(),
             set_sizes: BTreeMap::from([(default_set.clone(), (size, size))]),
@@ -2203,7 +2209,12 @@ impl PaintState {
         // stroke opens — it takes the same transforms), at the
         // stroke-start tile's density (a cross-size-tile stroke applies
         // these to its other tiles too — the module docs' boundary).
-        let start_tpv = self.texels_per_uv_for_channel(self.route_tile(uv), &self.active_channel);
+        let start_tile = self.route_tile(uv);
+        let start_tpv = self.texels_per_uv_for_channel(start_tile, &self.active_channel);
+        self.stroke_frame = Some(StrokeFrame {
+            tile: start_tile,
+            texels_per_uv: start_tpv,
+        });
         self.stroke_symmetry = self
             .symmetry
             .is_active()
@@ -4838,9 +4849,21 @@ impl PaintState {
             let tail = self.conditioner.finish();
             if !tail.is_empty() {
                 let radius = BRUSH_RADIUS_TEXELS * self.brush_size;
-                self.stage_stamps(self.active_tile, &tail, radius, true);
+                let frame = self.stroke_frame.unwrap_or(StrokeFrame {
+                    tile: self.active_tile,
+                    texels_per_uv: self
+                        .texels_per_uv_for_channel(self.active_tile, &self.stroke_channel),
+                });
+                self.stage_stamps_in_frame(
+                    frame,
+                    &tail,
+                    radius,
+                    true,
+                    Some((self.active_tile, self.active_tile)),
+                );
             }
         }
+        self.stroke_frame = None;
         self.stroking = false;
         // [m7] The owner-deleted-mid-stroke boundary: the verdict is one
         // frame old, and kinds never mutate, so a live stroke's owner can
@@ -5998,22 +6021,20 @@ impl PaintState {
     ) {
         profiling::scope!("stroke_eval");
         // Per-tile routing (UDIM slice 4): an ORIGINAL event picks the
-        // active tile; mirrors route by their own UV below but never move
-        // the active tile (the view keeps showing the tile under the
-        // pointer). Crossing into another tile mid-stroke resets the
-        // conditioner: local coordinates jump at the seam, and smoothing
-        // or spacing across that jump would streak the new tile (v1:
-        // per-event routing, no cross-tile continuity).
+        // active tile; mirrors never move it. The frozen start frame keeps
+        // conditioner history across the transition, and only the real
+        // previous/current pointer tiles are dab-routable.
+        let previous_active_tile = self.active_tile;
         if expand_seams {
             let tile = self.route_tile(uv);
             if !self.ensure_tile(tile) {
                 return;
             }
             if tile != self.active_tile {
-                self.conditioner.reset();
                 self.active_tile = tile;
             }
         }
+        let original_transition = expand_seams.then_some((previous_active_tile, self.active_tile));
         // Seam-aware expansion at the UV layer, before texel conversion
         // (design slice 3, item 2): mirror positions become ADDITIONAL
         // `push_event_styled` calls at the mirrored UVs with
@@ -6059,28 +6080,36 @@ impl PaintState {
                 );
             }
         }
-        // Mirrors across a tile seam land in the other tile: route by the
-        // mirrored UV's own tile.
-        let tile = if expand_seams {
-            self.active_tile
-        } else {
-            let tile = self.route_tile(uv);
+        // Mirrors still materialize their own tile up front, but never move
+        // the active tile. Dab-owned routing below also covers smoothed dabs
+        // that cross a boundary before the raw pointer does.
+        let mirror_tile = (!expand_seams).then(|| self.route_tile(uv));
+        if let Some(tile) = mirror_tile {
             if !self.ensure_tile(tile) {
                 return;
             }
-            tile
+        }
+        // Every original and mirror event conditions in the start tile's
+        // frozen frame. A tile transition therefore changes target routing
+        // without reseeding smoothing or discarding residual spacing.
+        let frame = self.stroke_frame.unwrap_or(StrokeFrame {
+            tile: self.route_tile(uv),
+            texels_per_uv: self
+                .texels_per_uv_for_channel(self.route_tile(uv), &self.active_channel),
+        });
+        let conditioner_frame = if let Some(tile) = mirror_tile {
+            // A mirror may live many UV units away on another island. Keep
+            // its established tile-local conditioning instead of turning
+            // that jump into thousands of interpolated dabs in the primary
+            // frame. Original events alone use the frozen start frame.
+            StrokeFrame {
+                tile,
+                texels_per_uv: self.texels_per_uv_for_channel(tile, &self.stroke_channel),
+            }
+        } else {
+            frame
         };
-        // The L2 kill: the conversion feeds the conditioner (the dab
-        // spacing operates in texel space after this line), so it reads
-        // the ACTIVE CHANNEL's density — a channel override diverging
-        // from the set's size must space dabs at the channel's own
-        // density, and the ring's probe twin (cursor_radius_px) reads
-        // the same fn, so the two arms can never disagree.
-        let texel = local_texel(
-            [uv.x, uv.y],
-            tile,
-            self.texels_per_uv_for_channel(tile, &self.active_channel),
-        );
+        let texel = conditioner_frame.local_texel([uv.x, uv.y]);
         // Synthetic event clock (see EVENT_STEP_NS): every event — original
         // or mirror — advances time so the conditioner actually progresses.
         self.event_seq += 1;
@@ -6099,7 +6128,59 @@ impl PaintState {
             return;
         }
         let radius = BRUSH_RADIUS_TEXELS * sanitize_size(radius_scale);
-        self.stage_stamps(tile, &stamps, radius, expand_seams);
+        if let Some(tile) = mirror_tile {
+            self.stage_stamps(tile, &stamps, radius, false);
+        } else {
+            self.stage_stamps_in_frame(frame, &stamps, radius, expand_seams, original_transition);
+        }
+    }
+
+    /// Route original-event dabs through global UV into deterministic
+    /// per-tile groups, bounded to the pointer's previous/current tile.
+    /// Mirrors never call this helper: their distant islands keep direct
+    /// tile-local staging so a return jump cannot create intermediate tiles.
+    fn stage_stamps_in_frame(
+        &mut self,
+        frame: StrokeFrame,
+        stamps: &[umber_brush::DabPlan],
+        radius: f32,
+        expand_seams: bool,
+        original_transition: Option<(u16, u16)>,
+    ) {
+        let channel = self.stroke_channel.clone();
+        let mut groups: BTreeMap<u16, (Vec<umber_brush::DabPlan>, f32)> = BTreeMap::new();
+        for dab in stamps {
+            let global = frame.global_uv(dab.pos);
+            let dab_tile = self.route_tile(emath::pos2(global[0], global[1]));
+            let target_tile = match original_transition {
+                Some((previous, current)) => {
+                    if dab_tile == previous || dab_tile == current {
+                        dab_tile
+                    } else {
+                        // A seam mirror can leave the conditioner on a
+                        // distant island. The return jump must not create
+                        // every intermediate UDIM tile; only the pointer's
+                        // previous/current transition is dab-routable.
+                        current
+                    }
+                }
+                None => dab_tile,
+            };
+            if !self.ensure_tile(target_tile) {
+                continue;
+            }
+            let target_tpv = self.texels_per_uv_for_channel(target_tile, &channel);
+            let (converted, group_radius) =
+                frame.convert_dab_for_target(*dab, target_tile, target_tpv, radius);
+            groups
+                .entry(target_tile)
+                .or_insert_with(|| (Vec::new(), group_radius))
+                .0
+                .push(converted);
+        }
+        for (target_tile, (group_dabs, group_radius)) in groups {
+            self.stage_stamps(target_tile, &group_dabs, group_radius, expand_seams);
+        }
     }
 
     /// Stamps planned dabs onto `tile` through every stroke hook (layer
@@ -6781,6 +6862,53 @@ fn clone_offset_texels(offset_uv: (f32, f32), texels_per_uv: f32) -> [f32; 2] {
 fn tile_uv_offset(tile: u16) -> (f32, f32) {
     let index = tile.saturating_sub(FIRST_TILE);
     (f32::from(index % 10), f32::from(index / 10))
+}
+
+/// One original-event stroke's frozen conditioning frame: its start tile
+/// and active-channel texel density. Original UVs condition here before
+/// each resulting dab is routed back through global UV into an allowed
+/// pointer-transition target. Mirrors keep their own tile-local frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StrokeFrame {
+    tile: u16,
+    texels_per_uv: f32,
+}
+
+impl StrokeFrame {
+    /// Global UV to this frame's local texel coordinates.
+    fn local_texel(self, uv: [f32; 2]) -> [f32; 2] {
+        local_texel(uv, self.tile, self.texels_per_uv)
+    }
+
+    /// Frame-local texel coordinates to global UV, the inverse of
+    /// [`Self::local_texel`].
+    fn global_uv(self, frame_pos: [f32; 2]) -> [f32; 2] {
+        let (tile_u, tile_v) = tile_uv_offset(self.tile);
+        let density = self.texels_per_uv;
+        [
+            frame_pos[0] / density + tile_u,
+            tile_v + 1.0 - frame_pos[1] / density,
+        ]
+    }
+
+    /// Convert a dab position and its separate radius argument into a target
+    /// tile. Same-frame conversion returns both unchanged, avoiding a float
+    /// round trip and preserving single-tile output bit-for-bit.
+    fn convert_dab_for_target(
+        self,
+        dab: umber_brush::DabPlan,
+        target_tile: u16,
+        target_tpv: f32,
+        radius: f32,
+    ) -> (umber_brush::DabPlan, f32) {
+        if target_tile == self.tile && target_tpv == self.texels_per_uv {
+            return (dab, radius);
+        }
+        let global = self.global_uv(dab.pos);
+        let mut converted = dab;
+        converted.pos = local_texel(global, target_tile, target_tpv);
+        (converted, radius * (target_tpv / self.texels_per_uv))
+    }
 }
 
 /// Rebases a click `uv` into `tile`'s local `[0, 1]` frame by subtracting
@@ -11992,6 +12120,157 @@ mod tests {
             assert_eq!(new[0].to_bits(), old[0].to_bits(), "x at {uv:?}");
             assert_eq!(new[1].to_bits(), old[1].to_bits(), "y at {uv:?}");
         }
+    }
+
+    #[test]
+    fn stroke_frame_global_uv_round_trips_across_tiles_and_densities() {
+        for (tile, density, uv) in [
+            (1001, 64.0, [0.25, 0.75]),
+            (1002, 128.0, [1.25, 0.75]),
+            (1011, 256.0, [0.25, 1.75]),
+        ] {
+            let frame = StrokeFrame {
+                tile,
+                texels_per_uv: density,
+            };
+            let local = frame.local_texel(uv);
+            let round_trip = frame.global_uv(local);
+            for axis in 0..2 {
+                assert!(
+                    (round_trip[axis] - uv[axis]).abs() <= 1e-5,
+                    "tile {tile} density {density} axis {axis}: {round_trip:?} != {uv:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn same_frame_dabs_skip_the_float_round_trip() {
+        let frame = StrokeFrame {
+            tile: 1002,
+            texels_per_uv: 128.0,
+        };
+        let dab = umber_brush::DabPlan {
+            pos: [12.5, 31.25],
+            alpha_multiplier: 0.75,
+        };
+        let (converted, radius) = frame.convert_dab_for_target(dab, 1002, 128.0, 8.0);
+        assert_eq!(converted, dab);
+        assert_eq!(radius.to_bits(), 8.0_f32.to_bits());
+    }
+
+    fn exact_crossing_state(device: wgpu::Device, queue: wgpu::Queue) -> PaintState {
+        let mut state =
+            PaintState::with_target_size(device, queue, 512).expect("paint state builds");
+        state.set_mesh(&two_tile_strip());
+        state.set_exact_input(true);
+        state.begin_stroke(emath::pos2(0.90, 0.5));
+        state.extend_stroke(emath::pos2(0.99, 0.5));
+        state
+    }
+
+    #[test]
+    fn tile_crossing_preserves_exact_input_spacing() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let mut state = exact_crossing_state(device, queue);
+        let before_crossing = state.staged_dab_count();
+        assert_eq!(
+            before_crossing, 9,
+            "46.08 texels at 4.8 spacing emits 9 dabs"
+        );
+
+        state.extend_stroke(emath::pos2(1.01, 0.5));
+        let crossing_delta = state.staged_dab_count() - before_crossing;
+        assert_eq!(
+            crossing_delta, 3,
+            "spacing resumes from the last dab at x=504, not the prior event: 3 dabs, no reseed"
+        );
+
+        state.extend_stroke(emath::pos2(1.10, 0.5));
+        state.end_stroke();
+        assert_eq!(state.staged_dab_count(), 22);
+        assert!(state.staged_batch_count_for(1001) > 0);
+        assert!(state.staged_batch_count_for(1002) > 0);
+        assert_eq!(state.active_tile(), 1002);
+    }
+
+    #[test]
+    fn tile_crossing_does_not_reseed_smoothing() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let mut state =
+            PaintState::with_target_size(device, queue, 512).expect("paint state builds");
+        state.set_mesh(&two_tile_strip());
+        state.begin_stroke(emath::pos2(0.90, 0.5));
+        state.extend_stroke(emath::pos2(0.99, 0.5));
+        let before_crossing = state.staged_dab_count();
+        assert!(before_crossing > 0);
+
+        state.extend_stroke(emath::pos2(1.01, 0.5));
+        assert!(
+            state.staged_dab_count() > before_crossing,
+            "the first smoothed event after a tile change must not become a fresh zero-dab seed"
+        );
+        state.end_stroke();
+    }
+
+    #[test]
+    fn mixed_density_conversion_preserves_uv_footprint() {
+        let frame = StrokeFrame {
+            tile: 1002,
+            texels_per_uv: 256.0,
+        };
+        let dab = umber_brush::DabPlan {
+            pos: [64.0, 128.0],
+            alpha_multiplier: 0.5,
+        };
+        let (converted, radius) = frame.convert_dab_for_target(dab, 1002, 512.0, 8.0);
+        assert_eq!(converted.pos, [128.0, 256.0]);
+        assert_eq!(converted.alpha_multiplier.to_bits(), 0.5_f32.to_bits());
+        assert_eq!(radius, 16.0, "512/256 density doubles target texel radius");
+    }
+
+    #[test]
+    fn drag_dot_finish_uses_the_frozen_frame() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let mut state =
+            PaintState::with_target_size(device, queue, 512).expect("paint state builds");
+        state.set_mesh(&two_tile_strip());
+        state.set_exact_input(true);
+        state
+            .conditioner
+            .set_method(umber_brush::StrokeMethod::DragDot)
+            .expect("Drag Dot is valid");
+        state.begin_stroke(emath::pos2(0.90, 0.5));
+        state.extend_stroke(emath::pos2(1.20, 0.5));
+        assert_eq!(
+            state.staged_dab_count(),
+            0,
+            "Drag Dot withholds its dot until finish"
+        );
+
+        state.end_stroke();
+        assert_eq!(state.staged_dab_count(), 1);
+        state.process_pending().expect("finish dab drains");
+        let painted = state
+            .read_channel_tile(1002, BASE_COLOR_CHANNEL)
+            .expect("tile 1002 reads back");
+        let painted_x: Vec<u32> = painted
+            .data
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(_, rgba)| rgba[3] != 0)
+            .map(|(index, _)| index as u32 % painted.width)
+            .collect();
+        assert!(
+            !painted_x.is_empty() && painted_x.iter().all(|&x| x < 200),
+            "the finish dab must land around local x=102.4, not the raw frame's out-of-range x=614.4"
+        );
     }
 
     #[test]

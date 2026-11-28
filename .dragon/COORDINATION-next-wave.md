@@ -2,7 +2,7 @@
 
 ## CURRENT STATE (rewrite this block on every claim or landing)
 
-**Updated 2026-11-26:** Windows CI hardening is closed at `c14d1baf` with two-platform CI success `45829837272`; final docs close-out `ec979743` is origin-verified. Full-project audit brief `32f582dd81989f36ad24a8ea3ac9d2ae3750c284` is now active under `razul-full-audit-2026-11-26`. Mechanical census: 16 crates, 3,295 test attributes, 372,122 Rust LOC, 399,235 total code LOC. All six 2026-10-24 headline debts are directly confirmed closed. Five independent read-only lens agents (engine, formats, tools, UI/UX/requirements, platform) are in flight; report surfaces are locked. Consume findings before any renewed code-ready claim.
+**Updated 2026-11-28:** the full-project audit is closed across all five lenses, with platform closeout `d8cce8cb` and packaging run `46137587286` green. UDIM continuity design `a4e98749` is implemented under `razul-udim-continuity`: original events condition in a frozen start-tile + channel-density frame without a transition reset, dabs route across the pointer's previous/current tile with density-scaled radius, mirrors retain tile-local conditioning, and finish tails use the same frame conversion. Full paint 221/221, full app 939 bin + every integration target zero failures, strict paint/app clippy clean, scorecard 3,366. Independent review `deleg_5b0a2f6b` returned SHIP. Requirements/parity/ROADMAP/STATE/queue row 634 and final commit/push/targeted CI are the remaining landing steps.
 
 
 ## Historical coordination snapshots (append-only; not current status)
