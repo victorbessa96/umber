@@ -2,7 +2,7 @@
 
 ## CURRENT STATE (rewrite this block on every claim or landing)
 
-**Updated 2026-11-29:** autonomous human-gate prep and non-publishing release preflight are complete under `razul-release-prep`. Dogfood fixture `Body`/`Hilt` and alpha checksums verified. Native-speaker packet covers 97 added keys across 28 commits with 97/97 placeholder parity and every review row open. Signing memo recommends SignPath sponsored OSS first, SSL.com IV + eSigner Tier 1 $309/year fallback; no account or purchase. Release CI `46275352647` and packaging `46281132313` both succeeded on `85bc2c38`; no tag or publication. Final prep docs commit/push is next. WinInk, desktop/pen checks, sampled-4K hardware measurement, rendering upgrades, and product decisions remain gated.
+**Updated 2026-11-29:** Texture Sets readability is implemented under `razul-texture-set-readability`, design `6f3cd0f3`. Real UI OCR found channel Remove clipping and unlabeled tile counts; both are fixed. Two RED-GREEN regressions pass, the after-capture shows full Remove and `0 tiles`/`1 tile`, full app 941/941 plus every integration target zero failures, strict app clippy clean, scorecard 3,373. Independent re-review `deleg_c41461fd` returned SHIP with zero findings; implementation commit/push and targeted CI follow. WinInk, desktop/pen checks, sampled-4K hardware measurement, rendering upgrades, and product decisions remain gated.
 
 
 ## Historical coordination snapshots (append-only; not current status)

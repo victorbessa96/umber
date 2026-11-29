@@ -217,3 +217,12 @@ Built differently from 9.1, on purpose:
 - R-RAIL-4: no fold button on the column header (egui_dock 0.21.1 has no header hook besides the add-popup); folding is in Window and the palette, unfolding is the rail's top button. **Fold state does not persist**: layouts save unfolded, so the layouts file schema is unchanged and a crash can never strand panels on a rail.
 - R-RAIL-5 (fold before tabbing the 2D view on narrow boots): not done; A2-3's tabbing still applies.
 - R-RAIL-3: the flyout closes by its rail icon or Escape, not by a click outside. It is not verified live: the control channel has no pointer method and this Wayland session has no input injector.
+
+## 10. Third-round targeted audit (2026-11-29)
+
+The current debug build was exercised on the live Wayland compositor with an isolated profile and the real two-material fixture. OCR of the actual frame and high-scale crops found two new Texture Sets defects, not duplicates of the closed U1–U7 or accessibility work:
+
+- **Channel-manage clipping:** every non-baseColor `Remove` button rendered as `Remo` at the default 960-point working width. The fixed 120-point rename editor, kind label, and button exceeded the panel. Fixed with `horizontal_wrapped` and an available-width editor capped at 120 points with a 60-point floor. RED rect `[[214.8 29.5] - [270.1 47.5]]` at 260 points is now GREEN, and the after-capture shows full `Remove` text.
+- **Unlabeled tile count:** set summaries rendered bare `0` and `1` after the resolution. Fixed with localized `1 tile` / `{ $count } tiles` labels in both catalogs, pinned by exact summary tests.
+
+Full app battery 941/941, strict app clippy clean, scorecard 3,373. Design `6f3cd0f3`; report `docs/loop/kill-reports/2026-11-29-texture-set-readability.md`. Review R1 found a doc-placement issue, fixed with full-rectangle and zero-tile coverage added; re-review `deleg_c41461fd` returned SHIP with zero findings.

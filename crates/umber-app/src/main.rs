@@ -3682,6 +3682,19 @@ fn properties_row_labels(kind: umber_gui::ContextKind) -> Vec<String> {
     }
 }
 
+/// One set row's readable resolution and explicit tile-count summary.
+fn texture_set_summary(name: &str, width: u32, height: u32, tiles: usize) -> String {
+    let count = if tiles == 1 {
+        tr("texturesets.tile-count-one")
+    } else {
+        crate::i18n::tr_args(
+            "texturesets.tile-count-other",
+            [("count", fluent::FluentValue::from(tiles.to_string()))],
+        )
+    };
+    format!("{name} ({width}×{height}, {count})")
+}
+
 /// The Texture Sets panel's per-set paint-target size section (CORE-LOOP
 /// CRITICAL 2, the 2026-10-12 strategy review): one selectable row per
 /// known set (the session set is always listed — mesh load retargets it),
@@ -3747,7 +3760,7 @@ fn texture_sets_panel_ui(
             ui.selectable_value(
                 &mut active,
                 name.clone(),
-                format!("{name} ({width}×{height}, {tiles})"),
+                texture_set_summary(name, width, height, tiles),
             );
         }
     });
@@ -4001,7 +4014,7 @@ fn channel_manage_ui(
     let mut edits = Vec::new();
     for channel in &session.channels {
         let name = channel.name.as_str();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if name == umber_core::BASE_COLOR_CHANNEL {
                 ui.label(name)
                     .on_hover_text(tr("texturesets.channel-base-color"));
@@ -4012,8 +4025,9 @@ fn channel_manage_ui(
                 .ctx()
                 .data(|d| d.get_temp(edit_id))
                 .unwrap_or_else(|| name.to_owned());
+            let editor_width = (ui.available_width() - 140.0).clamp(60.0, 120.0);
             let response = ui
-                .add(egui::TextEdit::singleline(&mut text).desired_width(120.0))
+                .add(egui::TextEdit::singleline(&mut text).desired_width(editor_width))
                 .on_hover_text(tr("texturesets.channel-rename"));
             if response.changed() {
                 ui.ctx().data_mut(|d| d.insert_temp(edit_id, text.clone()));
@@ -8868,6 +8882,38 @@ mod channel_manage_tests {
     }
 
     #[test]
+    fn remove_stays_fully_visible_at_narrow_panel_width() {
+        let mut h = Harness::<State>::builder()
+            .with_size(egui::vec2(260.0, 400.0))
+            .build_ui_state(
+                |ui, s: &mut State| {
+                    if channel_manage_ui(ui, &mut s.set, None) {
+                        s.changed += 1;
+                    }
+                },
+                State {
+                    set: umber_core::TextureSet::new_default("Body"),
+                    changed: 0,
+                },
+            );
+        i18n::init();
+        h.run();
+        let remove = tr("texturesets.channel-remove");
+        let removes: Vec<_> = h.query_all_by_label(&remove).collect();
+        assert_eq!(removes.len(), 4);
+        for widget in removes {
+            let rect = widget.rect();
+            assert!(
+                rect.min.x >= 0.0
+                    && rect.min.y >= 0.0
+                    && rect.max.x <= 260.0
+                    && rect.max.y <= 400.0,
+                "Remove is clipped outside the 260-point panel: {rect:?}"
+            );
+        }
+    }
+
+    #[test]
     fn add_declares_and_a_duplicate_is_refused_with_its_reason() {
         let mut h = harness();
         let add_id = Id::new(("channel-manage-add", "Body"));
@@ -8892,6 +8938,23 @@ mod channel_manage_tests {
         assert_eq!(h.state().changed, 1);
         let reason = channel_error_text(&umber_core::ChannelError::Duplicate("ROUGHNESS".into()));
         assert!(h.query_by_label(&reason).is_some(), "the reason shows");
+    }
+
+    #[test]
+    fn texture_set_summary_names_tile_count() {
+        i18n::init();
+        assert_eq!(
+            texture_set_summary("TextureSet", 4096, 4096, 0),
+            "TextureSet (4096×4096, 0 tiles)"
+        );
+        assert_eq!(
+            texture_set_summary("TextureSet", 4096, 4096, 1),
+            "TextureSet (4096×4096, 1 tile)"
+        );
+        assert_eq!(
+            texture_set_summary("cube_2mat_ascii7400", 4096, 4096, 2),
+            "cube_2mat_ascii7400 (4096×4096, 2 tiles)"
+        );
     }
 
     #[test]
