@@ -2,7 +2,7 @@
 
 ## CURRENT STATE (rewrite this block on every claim or landing)
 
-**Updated 2026-11-28:** bounded HSL implementation `1f337de7` is committed and pushed to origin/master. Five focused tests GREEN, full core 364/364, full app 939 bin + every integration target zero failures, strict core clippy clean, scorecard 3,371. Independent review `deleg_b453f539` returned SHIP. Targeted CI `46193656608` completed SUCCESS on Ubuntu and Windows; all five HSL tests executed and passed on each platform. Final CI-evidence docs and origin read-back are the only remaining closeout steps.
+**Updated 2026-11-29:** autonomous human-gate prep and non-publishing release preflight are complete under `razul-release-prep`. Dogfood fixture `Body`/`Hilt` and alpha checksums verified. Native-speaker packet covers 97 added keys across 28 commits with 97/97 placeholder parity and every review row open. Signing memo recommends SignPath sponsored OSS first, SSL.com IV + eSigner Tier 1 $309/year fallback; no account or purchase. Release CI `46275352647` and packaging `46281132313` both succeeded on `85bc2c38`; no tag or publication. Final prep docs commit/push is next. WinInk, desktop/pen checks, sampled-4K hardware measurement, rendering upgrades, and product decisions remain gated.
 
 
 ## Historical coordination snapshots (append-only; not current status)

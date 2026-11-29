@@ -364,7 +364,7 @@ freeze-recovery close scripts; the loop restart machinery
 
 ### Partner-gated — his calls, queued and named
 
-The published alpha and SPEC v1.1 ratification are complete (`v0.1.0-alpha.1` at `bc4d642f`, 2026-11-16). Remaining human release work is the dogfood walkthrough (C2-24), final signing decision (C2-22), release-checklist walkthrough, upstream bug drafts (docs/upstream/), and the i18n native-speaker pass. The .ftl lock is **CLOSED 2026-11-16**: it was lifted per the 2026-10-24 audit; only the native-speaker pass remains a human-quality gate.
+The published alpha and SPEC v1.1 ratification are complete (`v0.1.0-alpha.1` at `bc4d642f`, 2026-11-16). Remaining human release work is the dogfood walkthrough (C2-24), final signing decision (C2-22), release-checklist walkthrough, upstream bug drafts (docs/upstream/), and the i18n native-speaker pass. The .ftl lock is **CLOSED 2026-11-16**: it was lifted per the 2026-10-24 audit; only the native-speaker pass remains a human-quality gate. Autonomous prep is complete: dogfood fixture/checksums verified, the 97-key native-speaker packet is in `docs/loop/briefs/2026-11-29-native-speaker-review-packet.md`, and the sourced signing memo is in `docs/research/2026-11-29-windows-signing-options.md`. Non-publishing release preflight `85bc2c38` is green on application `46275352647` and packaging `46281132313`; no tag or release-phase call was made.
 
 ## Standing debts (refreshed 2026-11-17; rows below are closed landed items unless explicitly named OPEN)
 

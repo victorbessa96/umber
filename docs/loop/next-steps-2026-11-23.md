@@ -50,12 +50,12 @@ This supersedes `next-steps-2026-11-16.md` as the current work map. Git refs and
 
 ## E. Partner and release gates — queued, not self-opened
 
-1. **Dogfood C2-24:** run the prepared two-material prop through first-run, painting, baking, save/reopen, and export on the published alpha, with real observations and output hashes. Use the alpha only for its actual feature set or a newer explicit build for post-alpha D2–D5/displacement; do not claim the alpha covers those commits.
+1. **Dogfood C2-24:** run the prepared two-material prop through first-run, painting, baking, save/reopen, and export on the published alpha, with real observations and output hashes. Use the alpha only for its actual feature set or a newer explicit build for post-alpha D2–D5/displacement; do not claim the alpha covers those commits. Prep verified 2026-11-29: `cube_2mat_ascii7400.fbx` contains `Material::Body` and `Material::Hilt`, and the published alpha checksum file matches the prep brief. See `docs/loop/kill-reports/2026-11-29-human-gate-prep.md`.
 2. **Answer product questions:** projection calls above, plus the dogfood P1–P12 decisions on cage defaults/UX, ID source gating/blend defaults, ground-plane defaults/units/fit, rebake debounce, bake-log retention, margin default, displacement range/reset, bundled sample mesh, and baked-map export-preset inclusion.
 3. **Resolve dogfood findings:** every reproduced failure gets a brief, lock, fix, regression coverage where automatable, and a kill report.
-4. **Native-speaker pt-BR review:** review translation quality after string freeze, not only key parity.
-5. **Windows signing C2-22:** choose and document the signing route; the existing alpha remains deliberately unsigned with checksums.
-6. **Beta/RC/final release:** run `scripts/release-ci.sh` on the intended tip, verify every job and published artifact by read-back, observe the protocol/schema/string freezes, and leave the version bump, Beta/RC phase calls, and tags to Bessa.
+4. **Native-speaker pt-BR review:** review translation quality after string freeze, not only key parity. Packet `docs/loop/briefs/2026-11-29-native-speaker-review-packet.md` is prepared: 97 added post-alpha keys across 28 feature commits, 97/97 placeholder parity, and every human verdict row unchecked.
+5. **Windows signing C2-22:** choose and document the signing route; the existing alpha remains deliberately unsigned with checksums. Decision memo `docs/research/2026-11-29-windows-signing-options.md` recommends a SignPath sponsored-OSS application first, with SSL.com IV + eSigner Tier 1 at $309/year before taxes as the paid CI fallback. No account, purchase, or certificate request was made.
+6. **Beta/RC/final release:** run `scripts/release-ci.sh` on the intended tip, verify every job and published artifact by read-back, observe the protocol/schema/string freezes, and leave the version bump, Beta/RC phase calls, and tags to Bessa. Non-publishing preflight `85bc2c38` is green: application `46275352647` and packaging `46281132313` both succeeded; this is not a release-phase verdict.
 7. **Upstream submissions:** local drafts may be maintained, but every public PR remains subject to the public-posting gate.
 8. **Production Flatpak/AppImage publication:** remains final-release work, not an autonomous packaging side effect.
 

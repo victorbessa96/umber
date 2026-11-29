@@ -20,6 +20,9 @@ wave moving through ungated engineering in parallel with the human release gates
 
 ## Remaining release and product gates
 
+- **Autonomous prep complete:** dogfood fixture `Body`/`Hilt` and alpha checksums verified; native-speaker packet `docs/loop/briefs/2026-11-29-native-speaker-review-packet.md` covers 97 added keys across 28 commits with 97/97 placeholder parity and no human verdicts; signing memo `docs/research/2026-11-29-windows-signing-options.md` recommends SignPath sponsored OSS first, with SSL.com IV + eSigner Tier 1 at $309/year before taxes as fallback. No walkthrough, translation verdict, purchase, or certificate request was made.
+- **Non-publishing release preflight:** `85bc2c38` passed application run `46275352647` and packaging run `46281132313` on all jobs. This is technical evidence only, not a Beta/RC/final phase call or tag.
+
 1. **Dogfood, C2-24:** a two-material prop must be taken through first-run, painting, baking, save/reopen, and export using the published alpha. The prepared script is `docs/loop/briefs/2026-11-17-dogfood-walkthrough-prep.md`. This is a manual Bessa session, not a claim docs can manufacture.
 2. **Beta/final readiness:** resolve dogfood findings, run the native-speaker pt-BR pass, decide the Windows signing route, and rerun release CI on the intended release tip before any beta or stable tag.
 3. **Platform gates:** the live Windows Ink hook and real-pen validation remain blocked on a Windows session. The passive decode in `crates/stylus/src/winink.rs` is not the hook.
