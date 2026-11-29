@@ -32,6 +32,10 @@ Bounded CSS Color 3 `hsl()`/`hsla()` support is landed at `1f337de7` on design `
 
 Texture Sets readability is landed at `ed5dab6c` on design `6f3cd0f3`: channel-manage rows wrap with a responsive 60–120 point rename editor so Remove no longer clips, and set summaries name `1 tile` / `{ $count } tiles` in both locales. Two RED-GREEN regressions pin the 260-point layout and exact summaries. Full app 941/941 plus every integration target with zero failures, strict app clippy clean, scorecard 3,373. Independent re-review `deleg_c41461fd` returned SHIP with zero findings. Targeted CI `46310533963` succeeded on Ubuntu and Windows, with both new regressions executed on each platform. Report: `docs/loop/kill-reports/2026-11-29-texture-set-readability.md`.
 
+## Current UI follow-up (2026-11-29)
+
+Channel-add readability is implemented on design `156b8a9f`: two wrapped groups separate the responsive 60–120 point name editor from the 100-point kind ComboBox and Add button. Two regressions pin Add button containment and full kind-label width. Full app 943/943 plus every integration target with zero failures, strict app clippy clean, scorecard 3,375. Independent review `deleg_ff45a74c` returned SHIP with zero findings. Report: `docs/loop/kill-reports/2026-11-29-channel-add-readability.md`.
+
 ## Current vector wave (2026-11-21)
 
 K8i CSS2 functional RGB editable-vector import is landed at `0e543038`, with brief

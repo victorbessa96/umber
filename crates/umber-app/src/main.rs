@@ -4075,16 +4075,20 @@ fn channel_manage_ui(
         .ctx()
         .data(|d| d.get_temp(kind_id))
         .unwrap_or(umber_core::ChannelKind::Data);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let label = ui.label(tr("texturesets.channel-add-name"));
+        let editor_width = (ui.available_width() - 140.0).clamp(60.0, 120.0);
         let response = ui
-            .add(egui::TextEdit::singleline(&mut add_name).desired_width(120.0))
+            .add(egui::TextEdit::singleline(&mut add_name).desired_width(editor_width))
             .labelled_by(label.id);
         if response.changed() {
             ui.ctx()
                 .data_mut(|d| d.insert_temp(add_id, add_name.clone()));
         }
+    });
+    ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt(("channel-add-kind", session.name.as_str()))
+            .width(100.0)
             .selected_text(channel_kind_label(kind))
             .show_ui(ui, |ui| {
                 for option in [
@@ -8911,6 +8915,64 @@ mod channel_manage_tests {
                 "Remove is clipped outside the 260-point panel: {rect:?}"
             );
         }
+    }
+
+    #[test]
+    fn add_channel_button_stays_inside_narrow_panel() {
+        let mut h = Harness::<State>::builder()
+            .with_size(egui::vec2(260.0, 400.0))
+            .build_ui_state(
+                |ui, s: &mut State| {
+                    if channel_manage_ui(ui, &mut s.set, None) {
+                        s.changed += 1;
+                    }
+                },
+                State {
+                    set: umber_core::TextureSet::new_default("Body"),
+                    changed: 0,
+                },
+            );
+        i18n::init();
+        h.run();
+        let add_label = tr("texturesets.channel-add");
+        let add = h.get_by_label(&add_label);
+        let rect = add.rect();
+        assert!(
+            rect.min.x >= 0.0 && rect.min.y >= 0.0 && rect.max.x <= 260.0 && rect.max.y <= 400.0,
+            "Add channel is clipped outside the 260-point panel: {rect:?}"
+        );
+    }
+
+    #[test]
+    fn add_channel_kind_has_room_for_full_label() {
+        let mut h = Harness::<State>::builder()
+            .with_size(egui::vec2(260.0, 400.0))
+            .build_ui_state(
+                |ui, s: &mut State| {
+                    if channel_manage_ui(ui, &mut s.set, None) {
+                        s.changed += 1;
+                    }
+                },
+                State {
+                    set: umber_core::TextureSet::new_default("Body"),
+                    changed: 0,
+                },
+            );
+        i18n::init();
+        h.run();
+        let kind = h
+            .query_all_by_role(egui::accesskit::Role::ComboBox)
+            .last()
+            .expect("the add-row kind control renders");
+        let rect = kind.rect();
+        assert!(
+            rect.min.x >= 0.0 && rect.min.y >= 0.0 && rect.max.x <= 260.0 && rect.max.y <= 400.0,
+            "the add-row kind control is clipped outside the 260-point panel: {rect:?}"
+        );
+        assert!(
+            rect.width() >= 100.0,
+            "the add-row kind control is too narrow for its full label: {rect:?}"
+        );
     }
 
     #[test]

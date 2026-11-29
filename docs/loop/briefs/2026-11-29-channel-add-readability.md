@@ -1,8 +1,8 @@
 # Channel-add readability — bounded UI audit kill
 
-- Status: APPROVED for autonomous implementation 2026-11-29.
+- Status: IMPLEMENTED 2026-11-29; independent review `deleg_ff45a74c` SHIP; landing pending.
 - Lock: `razul-channel-add-readability`.
-- Scope: `crates/umber-app/src/main.rs` only, plus one focused kittest.
+- Scope: `crates/umber-app/src/main.rs` only, plus two focused kittests after the rendered after-check exposed the kind-label clipping.
 
 ## Finding
 
