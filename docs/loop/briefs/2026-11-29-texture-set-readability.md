@@ -1,6 +1,6 @@
 # Texture Sets readability — bounded UI audit kill
 
-- Status: IMPLEMENTED 2026-11-29; re-review `deleg_c41461fd` SHIP; landing pending.
+- Status: LANDED `ed5dab6c`; re-review `deleg_c41461fd` SHIP; targeted CI `46310533963` SUCCESS.
 - Lock: `razul-texture-set-readability`.
 - Scope: `crates/umber-app/src/main.rs`, the two i18n catalogs, and focused kittests only.
 

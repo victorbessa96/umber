@@ -2,7 +2,7 @@
 
 ## CURRENT STATE (rewrite this block on every claim or landing)
 
-**Updated 2026-11-29:** Texture Sets readability is implemented under `razul-texture-set-readability`, design `6f3cd0f3`. Real UI OCR found channel Remove clipping and unlabeled tile counts; both are fixed. Two RED-GREEN regressions pass, the after-capture shows full Remove and `0 tiles`/`1 tile`, full app 941/941 plus every integration target zero failures, strict app clippy clean, scorecard 3,373. Independent re-review `deleg_c41461fd` returned SHIP with zero findings; implementation commit/push and targeted CI follow. WinInk, desktop/pen checks, sampled-4K hardware measurement, rendering upgrades, and product decisions remain gated.
+**Updated 2026-11-29:** Texture Sets readability implementation `ed5dab6c` is committed and pushed to origin/master. Two RED-GREEN regressions pass, the after-capture shows full Remove and `0 tiles`/`1 tile`, full app 941/941 plus every integration target zero failures, strict app clippy clean, scorecard 3,373. Independent re-review `deleg_c41461fd` returned SHIP with zero findings. Targeted CI `46310533963` completed SUCCESS on Ubuntu and Windows; both new regressions executed and passed on each platform. Final CI-evidence docs and origin read-back are the only remaining closeout steps. WinInk, desktop/pen checks, sampled-4K hardware measurement, rendering upgrades, and product decisions remain gated.
 
 
 ## Historical coordination snapshots (append-only; not current status)

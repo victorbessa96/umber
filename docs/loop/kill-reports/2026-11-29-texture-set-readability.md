@@ -3,7 +3,7 @@
 - Lock: `razul-texture-set-readability`.
 - Design: `6f3cd0f3`.
 - Independent review `deleg_ebde5b92` found one documentation-placement defect; fixed by moving the helper above the panel contract and tightening full-rectangle and zero-tile coverage. Re-review `deleg_c41461fd`: **SHIP, zero findings**.
-- Commit/push/CI: not yet claimed.
+- Implementation `ed5dab6c` is committed and pushed to origin/master. Targeted CI `46310533963` completed **SUCCESS** on Ubuntu and Windows; both new regressions executed and passed on each platform.
 
 ## Outcome
 
@@ -33,5 +33,5 @@ No channel editing, set switching, visibility, resolution, paint, or persistence
 ## Honest boundaries
 
 - Independent review `deleg_ebde5b92` found one documentation-placement defect; fixed by moving the helper above the panel contract and tightening full-rectangle and zero-tile coverage. Re-review `deleg_c41461fd`: **SHIP, zero findings**.
-- Commit/push/targeted Ubuntu/Windows CI: not yet claimed.
+- Commit/push: `ed5dab6c` is origin-verified. Targeted Ubuntu/Windows CI `46310533963` is **SUCCESS**, with both new regressions executed on each platform.
 - No docking/theme redesign, channel behavior change, data-model change, or release action is included.

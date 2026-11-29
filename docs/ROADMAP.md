@@ -30,7 +30,7 @@ Bounded CSS Color 3 `hsl()`/`hsla()` support is landed at `1f337de7` on design `
 
 ## Current UI hardening (2026-11-29)
 
-Texture Sets readability is implemented on design `6f3cd0f3`: channel-manage rows wrap with a responsive 60–120 point rename editor so Remove no longer clips, and set summaries name `1 tile` / `{ $count } tiles` in both locales. Two RED-GREEN regressions pin the 260-point layout and exact summaries. Full app 941/941 plus every integration target with zero failures, strict app clippy clean, scorecard 3,373. Independent re-review `deleg_c41461fd` returned SHIP with zero findings. Report: `docs/loop/kill-reports/2026-11-29-texture-set-readability.md`.
+Texture Sets readability is landed at `ed5dab6c` on design `6f3cd0f3`: channel-manage rows wrap with a responsive 60–120 point rename editor so Remove no longer clips, and set summaries name `1 tile` / `{ $count } tiles` in both locales. Two RED-GREEN regressions pin the 260-point layout and exact summaries. Full app 941/941 plus every integration target with zero failures, strict app clippy clean, scorecard 3,373. Independent re-review `deleg_c41461fd` returned SHIP with zero findings. Targeted CI `46310533963` succeeded on Ubuntu and Windows, with both new regressions executed on each platform. Report: `docs/loop/kill-reports/2026-11-29-texture-set-readability.md`.
 
 ## Current vector wave (2026-11-21)
 
