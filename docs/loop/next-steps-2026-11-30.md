@@ -23,6 +23,7 @@ Base at planning: `d6d87e41a9f0c5460b111ab98036611a50d88f5d` == `origin/master`.
 - [ ] **B7: pt-BR technical quality pass.** Review all 97 prepared keys plus new completion-wave strings, correct confirmed issues, and verify placeholders/catalogs/real-font UI. Independent model review is not represented as a human native-speaker verdict.
 - [ ] **B8: Signing pipeline.** Implement SignPath-ready VERSIONINFO and release workflow wiring, unsigned development behavior, and non-publishing validation. No purchase or secret material in artifacts.
 - [ ] **B9: Harness fixes and measured regressions.** Fix any benchmark, performance, input-to-photon, packaging, or acceptance-harness defect discovered by the real measurements.
+- [ ] **B10: OpenPBR fixed-material conformance.** Build the missing SPEC QA suite, render the fixed corpus through MaterialX and Umber, compare with declared tolerances, and disposition every divergence. Parameter unit tests alone do not close it.
 
 ## C. Runtime and hardware validation
 
