@@ -3764,7 +3764,7 @@ fn texture_sets_panel_ui(
             );
         }
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.button(tr("texturesets.show-all")).clicked() {
             for name in &sets {
                 paint.set_set_hidden(name, false);
@@ -9016,6 +9016,39 @@ mod channel_manage_tests {
         assert_eq!(
             texture_set_summary("cube_2mat_ascii7400", 4096, 4096, 2),
             "cube_2mat_ascii7400 (4096×4096, 2 tiles)"
+        );
+    }
+
+    #[test]
+    fn pt_br_invert_stays_inside_narrow_panel() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        i18n::init();
+        let mut pt = i18n::I18n::builtin();
+        pt.set_locale("pt-BR");
+        i18n::install(pt);
+        let mut paint = paint_state::PaintState::with_target_size(device, queue, 16)
+            .expect("paint state builds");
+        let mut set = umber_core::TextureSet::new_default(paint_state::DEFAULT_TEXTURE_SET);
+        let mut pending = None;
+        let mut h = Harness::<()>::builder()
+            .with_size(egui::vec2(260.0, 400.0))
+            .build_ui(|ui| {
+                texture_sets_panel_ui(ui, Some(&mut paint), None, &mut set, &mut pending);
+            });
+        h.ctx.set_fonts(umber_gui::umber_fonts());
+        for _ in 0..5 {
+            h.step();
+        }
+        h.run();
+        let invert_label = tr("texturesets.invert");
+        let invert = h.get_by_label(&invert_label);
+        let rect = invert.rect();
+        i18n::install(i18n::I18n::builtin());
+        assert!(
+            rect.min.x >= 0.0 && rect.min.y >= 0.0 && rect.max.x <= 260.0 && rect.max.y <= 400.0,
+            "Inverter is clipped outside the 260-point panel: {rect:?}"
         );
     }
 

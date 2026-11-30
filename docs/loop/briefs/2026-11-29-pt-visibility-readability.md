@@ -1,6 +1,6 @@
 # pt-BR Texture Sets visibility readability — bounded UI audit kill
 
-- Status: APPROVED for autonomous implementation 2026-11-29.
+- Status: IMPLEMENTED 2026-11-29; independent review `deleg_48120f1e` SHIP; landing pending.
 - Lock: `razul-pt-visibility-readability`.
 - Scope: `crates/umber-app/src/main.rs` only, plus one focused pt-BR kittest.
 

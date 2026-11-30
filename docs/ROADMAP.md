@@ -36,6 +36,10 @@ Texture Sets readability is landed at `ed5dab6c` on design `6f3cd0f3`: channel-m
 
 Channel-add readability is landed at `3f7e16b9` on design `156b8a9f`: two wrapped groups separate the responsive 60–120 point name editor from the 100-point kind ComboBox and Add button. Two regressions pin Add button containment and full kind-label width. Full app 943/943 plus every integration target with zero failures, strict app clippy clean, scorecard 3,375. Independent review `deleg_ff45a74c` returned SHIP with zero findings. Targeted CI `46325823295` succeeded on Ubuntu and Windows, with both new regressions executed on each platform. Report: `docs/loop/kill-reports/2026-11-29-channel-add-readability.md`.
 
+## Current pt-BR UI follow-up (2026-11-29)
+
+Texture Sets visibility readability is implemented on design `390319c6`: `horizontal_wrapped` keeps pt-BR `Mostrar todos`, `Ocultar todos`, and `Inverter` fully visible at 260 points. The real-font regression failed at `[[209.0 50.0] - [264.3 68.0]]` before wrapping. Full app 944/944 plus every integration target with zero failures, strict app clippy clean, scorecard 3,376. Independent review `deleg_48120f1e` returned SHIP with zero findings. Report: `docs/loop/kill-reports/2026-11-29-pt-visibility-readability.md`.
+
 ## Current vector wave (2026-11-21)
 
 K8i CSS2 functional RGB editable-vector import is landed at `0e543038`, with brief
