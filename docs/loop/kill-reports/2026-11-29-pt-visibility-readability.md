@@ -3,7 +3,7 @@
 - Lock: `razul-pt-visibility-readability`.
 - Design: `390319c6`.
 - Independent review `deleg_48120f1e`: **SHIP, zero findings**.
-- Commit/push/CI: not yet claimed.
+- Implementation `cd9dac29` is committed and pushed to origin/master. Targeted CI `46336472702` completed **SUCCESS** on Ubuntu and Windows; the new regression executed and passed on each platform.
 
 ## Outcome
 
@@ -30,5 +30,5 @@ A one-off `Harness::render()` capture with the real Umber fonts was saved outsid
 ## Honest boundaries
 
 - Independent review `deleg_48120f1e`: **SHIP, zero findings**.
-- Commit/push/targeted Ubuntu/Windows CI: not yet claimed.
+- Commit/push: `cd9dac29` is origin-verified. Targeted Ubuntu/Windows CI `46336472702` is **SUCCESS**, with the new regression executed on each platform.
 - No visibility behavior, data model, or release action is included.

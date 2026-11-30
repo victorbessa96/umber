@@ -38,7 +38,7 @@ Channel-add readability is landed at `3f7e16b9` on design `156b8a9f`: two wrappe
 
 ## Current pt-BR UI follow-up (2026-11-29)
 
-Texture Sets visibility readability is implemented on design `390319c6`: `horizontal_wrapped` keeps pt-BR `Mostrar todos`, `Ocultar todos`, and `Inverter` fully visible at 260 points. The real-font regression failed at `[[209.0 50.0] - [264.3 68.0]]` before wrapping. Full app 944/944 plus every integration target with zero failures, strict app clippy clean, scorecard 3,376. Independent review `deleg_48120f1e` returned SHIP with zero findings. Report: `docs/loop/kill-reports/2026-11-29-pt-visibility-readability.md`.
+Texture Sets visibility readability is landed at `cd9dac29` on design `390319c6`: `horizontal_wrapped` keeps pt-BR `Mostrar todos`, `Ocultar todos`, and `Inverter` fully visible at 260 points. The real-font regression failed at `[[209.0 50.0] - [264.3 68.0]]` before wrapping. Full app 944/944 plus every integration target with zero failures, strict app clippy clean, scorecard 3,376. Independent review `deleg_48120f1e` returned SHIP with zero findings. Targeted CI `46336472702` succeeded on Ubuntu and Windows, with the new regression executed on each platform. Report: `docs/loop/kill-reports/2026-11-29-pt-visibility-readability.md`.
 
 ## Current vector wave (2026-11-21)
 

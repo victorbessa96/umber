@@ -2,7 +2,7 @@
 
 ## CURRENT STATE (rewrite this block on every claim or landing)
 
-**Updated 2026-11-29:** pt-BR Texture Sets visibility readability is implemented under `razul-pt-visibility-readability`, design `390319c6`. Stock-font kittesting was rejected as insufficient; real-font RED `[[209.0 50.0] - [264.3 68.0]]` is now GREEN with Inverter wrapped fully onto the next line. Rendered real-font after-OCR shows full `Mostrar todos`, `Ocultar todos`, and `Inverter`. Full app 944/944 plus every integration target zero failures, strict app clippy clean, scorecard 3,376. Independent review `deleg_48120f1e` returned SHIP with zero findings; implementation commit/push and targeted CI follow. WinInk, desktop/pen checks, sampled-4K hardware measurement, rendering upgrades, and product decisions remain gated.
+**Updated 2026-11-29:** pt-BR visibility implementation `cd9dac29` is committed and pushed to origin/master. Real-font RED `[[209.0 50.0] - [264.3 68.0]]` is now GREEN with Inverter wrapped fully onto the next line. Rendered real-font after-OCR shows full `Mostrar todos`, `Ocultar todos`, and `Inverter`. Full app 944/944 plus every integration target zero failures, strict app clippy clean, scorecard 3,376. Independent review `deleg_48120f1e` returned SHIP with zero findings. Targeted CI `46336472702` completed SUCCESS on Ubuntu and Windows; the new regression executed and passed on each platform. Final CI-evidence docs and origin read-back are the only remaining closeout steps. WinInk, desktop/pen checks, sampled-4K hardware measurement, rendering upgrades, and product decisions remain gated.
 
 
 ## Historical coordination snapshots (append-only; not current status)
