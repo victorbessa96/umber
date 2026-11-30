@@ -3,7 +3,7 @@
 - Lock: `razul-channel-add-readability`.
 - Design: `156b8a9f`.
 - Independent review `deleg_ff45a74c`: **SHIP, zero findings**.
-- Commit/push/CI: not yet claimed.
+- Implementation `3f7e16b9` is committed and pushed to origin/master. Targeted CI `46325823295` completed **SUCCESS** on Ubuntu and Windows; both new regressions executed and passed on each platform.
 
 ## Outcome
 
@@ -31,5 +31,5 @@ A one-off `Harness::render()` capture at 260×400 was saved outside the reposito
 ## Honest boundaries
 
 - Independent review `deleg_ff45a74c`: **SHIP, zero findings**.
-- Commit/push/targeted Ubuntu/Windows CI: not yet claimed.
+- Commit/push: `3f7e16b9` is origin-verified. Targeted Ubuntu/Windows CI `46325823295` is **SUCCESS**, with both new regressions executed on each platform.
 - No channel behavior, data model, or release action is included.
