@@ -2555,7 +2555,87 @@ pub struct UmberApp {
     /// A `viewport.screenshot` request in flight: the viewport command was
     /// sent, the reply lands as `egui::Event::Screenshot` on a later frame
     /// (handled at the top of `fn ui`, right after `drain_control`).
-    pending_screenshot: Option<std::sync::mpsc::Sender<Result<serde_json::Value, String>>>,
+    /// Bounded: a capture that is never delivered fails at `deadline` instead
+    /// of re-arming forever after the control client has already timed out.
+    pending_screenshot: Option<PendingScreenshot>,
+    /// Monotonic generation for `pending_screenshot`, so a stale
+    /// `Event::Screenshot` or an expired slot can never satisfy a newer
+    /// request.
+    screenshot_generation: u64,
+}
+
+struct PendingScreenshot {
+    reply: std::sync::mpsc::Sender<Result<serde_json::Value, String>>,
+    deadline: std::time::Instant,
+    generation: u64,
+    /// Earliest time another capture command may be armed. Repaint pacing
+    /// alone is insufficient: unrelated UI activity can drive frames far
+    /// more often than the retry interval.
+    next_retry: std::time::Instant,
+}
+
+/// Retry pacing leaves room for ordinary UI work instead of spinning the
+/// frame loop while a screenshot event is missing. The existing reply
+/// deadline remains the hard upper bound on the number of retries.
+const SCREENSHOT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[derive(Debug, PartialEq, Eq)]
+enum ScreenshotRetryAction {
+    Idle,
+    Wait,
+    Arm(u64),
+    Expire,
+}
+
+/// Only the `u64` generation attached to the live request may complete it.
+/// Missing or wrongly typed egui user data is stale by construction.
+fn screenshot_event_matches_pending(
+    user_data: &egui::UserData,
+    pending_generation: Option<u64>,
+) -> bool {
+    let event_generation = user_data
+        .data
+        .as_ref()
+        .and_then(|data| data.downcast_ref::<u64>())
+        .copied();
+    pending_generation.is_some_and(|generation| event_generation == Some(generation))
+}
+
+/// Take the live slot only for its own event. In particular, a stale event
+/// leaves a replacement request armed and a duplicate event finds no slot.
+fn take_matching_screenshot(
+    slot: &mut Option<PendingScreenshot>,
+    user_data: &egui::UserData,
+) -> Option<PendingScreenshot> {
+    let matches = slot.as_ref().is_some_and(|pending| {
+        screenshot_event_matches_pending(user_data, Some(pending.generation))
+    });
+    if matches {
+        slot.take()
+    } else {
+        None
+    }
+}
+
+/// The initial arm belongs to `drain_control`; later passes pace retries.
+/// Expiry wins over retry so an event-free request always clears its slot.
+/// `next_retry` gates the COMMAND, not just the repaint, so a busy UI cannot
+/// emit one capture per frame while no screenshot event arrives.
+fn screenshot_retry_action(
+    pending: Option<&PendingScreenshot>,
+    now: std::time::Instant,
+    armed_this_pass: bool,
+) -> ScreenshotRetryAction {
+    let Some(pending) = pending else {
+        return ScreenshotRetryAction::Idle;
+    };
+    if now >= pending.deadline {
+        ScreenshotRetryAction::Expire
+    } else if armed_this_pass || now < pending.next_retry {
+        ScreenshotRetryAction::Wait
+    } else {
+        ScreenshotRetryAction::Arm(pending.generation)
+    }
 }
 
 impl UmberApp {
@@ -2721,6 +2801,7 @@ impl UmberApp {
             control: None,
             bridge: None,
             pending_screenshot: None,
+            screenshot_generation: 0,
         })
     }
 }
@@ -3103,28 +3184,46 @@ impl UmberApp {
     /// request queue. `ui.inspect` answers from app state; `viewport.screenshot`
     /// asks egui for the last painted frame — the callback fires on the UI
     /// thread, so no pixels cross a thread boundary by hand.
-    fn drain_control(&mut self, ctx: &egui::Context) {
+    fn drain_control(&mut self, ctx: &egui::Context) -> bool {
         // Collect first: the `&self.control` borrow must end before any
         // arm takes `&mut self` (command.run dispatches into the app).
         let reqs: Vec<control::ControlRequest> = {
-            let Some(server) = &self.control else { return };
+            let Some(server) = &self.control else {
+                return false;
+            };
             server.requests.try_iter().collect()
         };
+        let mut screenshot_armed = false;
         for req in reqs {
             match req {
                 control::ControlRequest::Inspect { reply } => {
-                    let _ = reply.send(Ok(self.inspect_json()));
+                    let _ = reply.send(Ok(self.inspect_json(ctx)));
                 }
                 control::ControlRequest::Screenshot { reply } => {
                     // egui 0.36 has no callback API: send the viewport
                     // command and stash the reply; `fn ui` completes it when
                     // `egui::Event::Screenshot` arrives on a later frame.
-                    if let Some(old) = self.pending_screenshot.replace(reply) {
-                        let _ = old.send(Err("screenshot already in flight".into()));
+                    // The slot is generation-tagged and deadline-bounded so a
+                    // capture that never arrives cannot spin the repaint loop.
+                    self.screenshot_generation = self.screenshot_generation.wrapping_add(1);
+                    let generation = self.screenshot_generation;
+                    let now = std::time::Instant::now();
+                    let pending = PendingScreenshot {
+                        reply,
+                        deadline: now + control::UI_REPLY_TIMEOUT,
+                        generation,
+                        next_retry: now + SCREENSHOT_RETRY_INTERVAL,
+                    };
+                    if let Some(old) = self.pending_screenshot.replace(pending) {
+                        let _ = old.reply.send(Err(format!(
+                            "screenshot already in flight (superseded generation {})",
+                            old.generation
+                        )));
                     }
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
-                        egui::UserData::default(),
-                    ));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
+                        generation,
+                    )));
+                    screenshot_armed = true;
                     ctx.request_repaint();
                 }
                 control::ControlRequest::ListCommands { reply } => {
@@ -3171,12 +3270,29 @@ impl UmberApp {
                 }
             }
         }
+        screenshot_armed
     }
 
     /// `ui.inspect`'s payload: the dock's panels (each leaf's tabs, active
     /// tab and rect), the active tool + brush params, the active set's
     /// layer census, and the document's dirty/mesh flags. Read-only.
-    fn inspect_json(&self) -> serde_json::Value {
+    fn inspect_json(&self, ctx: &egui::Context) -> serde_json::Value {
+        // The content origin and dock rects are egui logical points, so both
+        // scale by the EFFECTIVE ppp (native scale times zoom). Native ppp is
+        // separate because xdotool resize requests use native window units.
+        let (pixels_per_point, native_pixels_per_point, content_origin) = ctx.input(|input| {
+            let viewport = input.viewport();
+            let native_ppp = viewport
+                .native_pixels_per_point
+                .unwrap_or(input.pixels_per_point);
+            let content_origin = viewport.inner_rect.map(|rect| {
+                [
+                    rect.min.x * input.pixels_per_point,
+                    rect.min.y * input.pixels_per_point,
+                ]
+            });
+            (input.pixels_per_point, native_ppp, content_origin)
+        });
         let panels: Vec<serde_json::Value> = self
             .dock
             .iter_leaves()
@@ -3224,6 +3340,9 @@ impl UmberApp {
         serde_json::json!({
             "app": "umber-app",
             "version": env!("CARGO_PKG_VERSION"),
+            "pixels_per_point": pixels_per_point,
+            "native_pixels_per_point": native_pixels_per_point,
+            "content_origin": content_origin,
             "panels": panels,
             "rails": self.rails.folded_sides().iter().map(|s| serde_json::json!({
                 "side": format!("{s:?}"),
@@ -5062,7 +5181,7 @@ impl eframe::App for UmberApp {
         // request queue at the top of the frame — the UMBER_THEME_FILE
         // poll's pattern. Inspect reads app state; screenshot sends
         // ViewportCommand::Screenshot and stashes the reply sender.
-        self.drain_control(ui.ctx());
+        let screenshot_armed_this_pass = self.drain_control(ui.ctx());
         // A vector drag must finish on primary release even if the UV tab was
         // hidden before its handle could emit `drag_stopped` (K3). The editor's
         // document-baseline check still wins if another command edited the path.
@@ -5088,17 +5207,61 @@ impl eframe::App for UmberApp {
                 });
             ui.ctx().request_repaint();
         }
-        // The `viewport.screenshot` reply arrives as an input event on a
-        // later frame; complete the stashed reply here (still the UI thread).
-        let shot = ui.ctx().input(|i| {
-            i.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
+        // Screenshot replies carry the requesting generation. Stale and
+        // duplicate events are ignored without disturbing the live slot.
+        let shots = ui.ctx().input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Screenshot {
+                        user_data, image, ..
+                    } => Some((user_data.clone(), image.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
         });
-        if let Some(img) = shot {
-            if let Some(reply) = self.pending_screenshot.take() {
-                let _ = reply.send(control::screenshot_reply(&img));
+        for (user_data, image) in shots {
+            if let Some(reply) = take_matching_screenshot(&mut self.pending_screenshot, &user_data)
+            {
+                let _ = reply.reply.send(control::screenshot_reply(&image));
+            }
+        }
+        // A single Screenshot command can be consumed without delivering its
+        // event when the desktop is otherwise idle. Retry only after the
+        // initial-arm pass, pace repaints, and clear the slot at the deadline
+        // even when no event ever arrives.
+        let screenshot_now = std::time::Instant::now();
+        match screenshot_retry_action(
+            self.pending_screenshot.as_ref(),
+            screenshot_now,
+            screenshot_armed_this_pass,
+        ) {
+            ScreenshotRetryAction::Idle => {}
+            ScreenshotRetryAction::Wait => {
+                if let Some(pending) = &self.pending_screenshot {
+                    ui.ctx().request_repaint_after(
+                        pending.next_retry.saturating_duration_since(screenshot_now),
+                    );
+                }
+            }
+            ScreenshotRetryAction::Expire => {
+                if let Some(pending) = self.pending_screenshot.take() {
+                    let _ = pending.reply.send(Err(format!(
+                        "screenshot timed out after {:?} (generation {})",
+                        control::UI_REPLY_TIMEOUT,
+                        pending.generation
+                    )));
+                }
+            }
+            ScreenshotRetryAction::Arm(generation) => {
+                if let Some(pending) = self.pending_screenshot.as_mut() {
+                    pending.next_retry = screenshot_now + SCREENSHOT_RETRY_INTERVAL;
+                }
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
+                        generation,
+                    )));
+                ui.ctx().request_repaint_after(SCREENSHOT_RETRY_INTERVAL);
             }
         }
         // Crash-safe GPU startup: the 3rd frame confirms the backend.
@@ -9666,6 +9829,141 @@ mod material_pick_tests {
         assert!(doc.redo(), "one redo restores both picked fills");
         let restored: Vec<u64> = doc.layers()[1..].iter().map(|layer| layer.id).collect();
         assert_eq!(restored, ids);
+    }
+}
+
+#[cfg(test)]
+mod screenshot_correlation_tests {
+    use super::{
+        screenshot_event_matches_pending, screenshot_retry_action, take_matching_screenshot,
+        PendingScreenshot, ScreenshotRetryAction,
+    };
+    use std::time::{Duration, Instant};
+
+    fn pending_slot(
+        generation: u64,
+        deadline: Instant,
+    ) -> (
+        PendingScreenshot,
+        std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
+    ) {
+        let (reply, receiver) = std::sync::mpsc::channel();
+        (
+            PendingScreenshot {
+                reply,
+                deadline,
+                generation,
+                // Due at or before the caller's captured `now` by default:
+                // these tests use deadlines of `now` or `now + 1s`. The
+                // pacing test overwrites this with a future gate explicitly.
+                next_retry: deadline - Duration::from_secs(1),
+            },
+            receiver,
+        )
+    }
+
+    #[test]
+    fn screenshot_event_accepts_live_generation() {
+        assert!(screenshot_event_matches_pending(
+            &egui::UserData::new(42_u64),
+            Some(42)
+        ));
+    }
+
+    #[test]
+    fn screenshot_event_rejects_stale_generation() {
+        assert!(!screenshot_event_matches_pending(
+            &egui::UserData::new(41_u64),
+            Some(42)
+        ));
+    }
+
+    #[test]
+    fn screenshot_event_rejects_missing_or_wrong_generation() {
+        assert!(!screenshot_event_matches_pending(
+            &egui::UserData::default(),
+            Some(42)
+        ));
+        assert!(!screenshot_event_matches_pending(
+            &egui::UserData::new("42"),
+            Some(42)
+        ));
+        assert!(!screenshot_event_matches_pending(
+            &egui::UserData::new(42_u64),
+            None
+        ));
+        assert!(!screenshot_event_matches_pending(
+            &egui::UserData::default(),
+            None
+        ));
+    }
+
+    #[test]
+    fn screenshot_retry_skips_initial_duplicate_arm() {
+        let now = Instant::now();
+        let (pending, _receiver) = pending_slot(7, now + Duration::from_secs(1));
+        assert_eq!(
+            screenshot_retry_action(Some(&pending), now, true),
+            ScreenshotRetryAction::Wait
+        );
+        assert_eq!(
+            screenshot_retry_action(Some(&pending), now, false),
+            ScreenshotRetryAction::Arm(7)
+        );
+        assert_eq!(
+            screenshot_retry_action(None, now, false),
+            ScreenshotRetryAction::Idle
+        );
+    }
+
+    #[test]
+    fn screenshot_retry_command_is_gated_by_next_retry() {
+        let now = Instant::now();
+        let (mut pending, _receiver) = pending_slot(11, now + Duration::from_secs(1));
+        pending.next_retry = now + Duration::from_millis(50);
+        assert_eq!(
+            screenshot_retry_action(Some(&pending), now, false),
+            ScreenshotRetryAction::Wait
+        );
+        assert_eq!(
+            screenshot_retry_action(Some(&pending), now + Duration::from_millis(49), false),
+            ScreenshotRetryAction::Wait
+        );
+        assert_eq!(
+            screenshot_retry_action(Some(&pending), now + Duration::from_millis(50), false),
+            ScreenshotRetryAction::Arm(11)
+        );
+    }
+
+    #[test]
+    fn screenshot_no_event_expires_and_stale_event_cannot_complete_next_request() {
+        let now = Instant::now();
+        let (expired, _expired_receiver) = pending_slot(8, now);
+        assert_eq!(
+            screenshot_retry_action(Some(&expired), now, false),
+            ScreenshotRetryAction::Expire
+        );
+
+        let (next, _next_receiver) = pending_slot(9, now + Duration::from_secs(1));
+        let mut slot = Some(next);
+        assert_eq!(
+            screenshot_retry_action(slot.as_ref(), now, false),
+            ScreenshotRetryAction::Arm(9)
+        );
+        assert!(take_matching_screenshot(&mut slot, &egui::UserData::new(8_u64)).is_none());
+        assert_eq!(slot.as_ref().map(|pending| pending.generation), Some(9));
+        assert!(take_matching_screenshot(&mut slot, &egui::UserData::new(9_u64)).is_some());
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn screenshot_duplicate_event_cannot_complete_twice() {
+        let now = Instant::now();
+        let (pending, _receiver) = pending_slot(10, now + Duration::from_secs(1));
+        let mut slot = Some(pending);
+        let event = egui::UserData::new(10_u64);
+        assert!(take_matching_screenshot(&mut slot, &event).is_some());
+        assert!(take_matching_screenshot(&mut slot, &event).is_none());
     }
 }
 

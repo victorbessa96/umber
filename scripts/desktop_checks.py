@@ -35,8 +35,11 @@ viewport.screenshot frame diff, not via xdotool window search.
 
 import argparse
 import base64
+import ctypes
+import ctypes.util
 import hashlib
 import json
+import math
 import os
 import secrets
 import shutil
@@ -185,6 +188,32 @@ def frame_diff(a, b):
     return n, (x0, y0, x1, y1) if n else None
 
 
+def frame_diff_region(a, b, rect):
+    """Differing pixels inside an inclusive bbox, for dialog-text presence.
+
+    A dismissed quit dialog can leave small hover/cursor/render deltas elsewhere
+    in the frame. Its title/body region is the stable signal: when Cancel really
+    dismisses it, that region returns to the pre-dialog frame.
+    """
+    wa, ha, bppa, pa = a
+    wb, hb, bppb, pb = b
+    if (wa, ha) != (wb, hb) or bppa != bppb:
+        return 10**9
+    x0, y0, x1, y1 = rect
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(wa - 1, x1), min(ha - 1, y1)
+    if x1 < x0 or y1 < y0:
+        return 0
+    n = 0
+    for y in range(y0, y1 + 1):
+        ra = pa[y * wa * bppa:(y + 1) * wa * bppa]
+        rb = pb[y * wb * bppb:(y + 1) * wb * bppb]
+        for x in range(x0, x1 + 1):
+            if ra[x * bppa:x * bppa + bppa] != rb[x * bppb:x * bppb + bppb]:
+                n += 1
+    return n
+
+
 # --------------------------------------------------------------------------
 # xdotool + process helpers
 # --------------------------------------------------------------------------
@@ -197,14 +226,67 @@ def xd(*args, timeout=25):
     return subprocess.run(["xdotool", *args], capture_output=True, text=True, timeout=timeout)
 
 
-def find_umber_window(timeout=90):
+def find_umber_window(timeout=90, pid=None):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        r = xd("search", "--name", "^Umber$")
+        args = ["search", "--name", "^Umber$"]
+        if pid is not None:
+            args[1:1] = ["--pid", str(pid)]
+        r = xd(*args)
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout.split()[0]
         time.sleep(1.0)
     return None
+
+
+class _XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_ulong * 5),
+    ]
+
+
+def send_wm_delete(win):
+    """Send a real WM_DELETE_WINDOW ClientMessage to `win`.
+
+    `xdotool windowclose` can destroy/kill the X window instead of asking the
+    client to close; winit only raises `close_requested` for the protocol
+    message, which is exactly the path the C2-1 quit guard must intercept.
+    """
+    libname = ctypes.util.find_library("X11") or "libX11.so.6"
+    x11 = ctypes.CDLL(libname)
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XInternAtom.restype = ctypes.c_ulong
+    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int,
+                               ctypes.c_long, ctypes.POINTER(_XClientMessageEvent)]
+    x11.XFlush.argtypes = [ctypes.c_void_p]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    d = x11.XOpenDisplay(None)
+    if not d:
+        raise RuntimeError("XOpenDisplay failed; DISPLAY/XAUTHORITY not usable")
+    try:
+        wm_protocols = x11.XInternAtom(d, b"WM_PROTOCOLS", False)
+        wm_delete = x11.XInternAtom(d, b"WM_DELETE_WINDOW", False)
+        ev = _XClientMessageEvent()
+        ev.type = 33  # ClientMessage
+        ev.display = d
+        ev.window = int(win)
+        ev.message_type = wm_protocols
+        ev.format = 32
+        ev.data = (ctypes.c_ulong * 5)(wm_delete, 0, 0, 0, 0)
+        if not x11.XSendEvent(d, int(win), False, 0, ctypes.byref(ev)):
+            raise RuntimeError("XSendEvent(WM_DELETE_WINDOW) failed")
+        x11.XFlush(d)
+    finally:
+        x11.XCloseDisplay(d)
 
 
 def win_geom(win):
@@ -217,23 +299,121 @@ def win_geom(win):
     return g  # X Y WIDTH HEIGHT
 
 
-def paint_stroke(win):
-    """xdotool LMB drag across the viewport center (brush is the default
-    tool; check 3 sends `key b` first to be sure)."""
+def inspected_ppp(ins):
+    ppp = float(ins.get("pixels_per_point", 0.0))
+    if not math.isfinite(ppp) or ppp <= 0.0:
+        raise RuntimeError(f"invalid ui.inspect pixels_per_point: {ppp}")
+    return ppp
+
+
+def physical_origin(ins, fallback_origin=(0.0, 0.0)):
+    origin = ins.get("content_origin")
+    if origin is None:
+        origin = fallback_origin
+    if len(origin) != 2:
+        raise RuntimeError(f"invalid ui.inspect content_origin: {origin}")
+    return float(origin[0]), float(origin[1])
+
+
+def uv_drag_geometry(ins, fallback_origin=(0.0, 0.0)):
+    """Map the active logical UV rect into physical X11 root coordinates."""
+    panels = ins.get("panels", [])
+    uv = next((p for p in panels if p.get("active") == "UvView"), None)
+    if not uv:
+        raise RuntimeError(f"no active UvView in ui.inspect: {panels}")
+    ppp = inspected_ppp(ins)
+    origin = physical_origin(ins, fallback_origin)
+    logical = [float(v) for v in uv["rect"]]
+    if len(logical) != 4 or logical[2] <= logical[0] or logical[3] <= logical[1]:
+        raise RuntimeError(f"invalid UvView rect in ui.inspect: {logical}")
+    uv_rect = tuple(
+        origin[index % 2] + value * ppp for index, value in enumerate(logical)
+    )
+    cx, cy = (uv_rect[0] + uv_rect[2]) * 0.5, (uv_rect[1] + uv_rect[3]) * 0.5
+    dx, dy = 55.0 * ppp, 45.0 * ppp
+    points = [
+        (cx - dx * 1.25, cy - dy * 1.25),
+        (cx - dx, cy - dy),
+        (cx - dx * 0.35, cy + dy * 0.45),
+        (cx + dx * 0.35, cy - dy * 0.3),
+        (cx + dx, cy + dy),
+    ]
+    for point in points:
+        x, y = point
+        if not (uv_rect[0] <= x <= uv_rect[2] and uv_rect[1] <= y <= uv_rect[3]):
+            raise RuntimeError(f"drag point {point} escapes transformed UV viewport {uv_rect}")
+    return points, uv_rect, ppp, origin
+
+
+def quit_button_point(ins, frame_size, button, fallback_origin=(0.0, 0.0)):
+    """Current-frame center plus measured logical offset, in physical pixels."""
+    offsets = {"cancel": (-6.0, 39.0), "discard": (-70.0, 39.0)}
+    if button not in offsets:
+        raise ValueError(f"unknown quit button: {button}")
+    ppp = inspected_ppp(ins)
+    origin = physical_origin(ins, fallback_origin)
+    offset = offsets[button]
+    return (
+        origin[0] + frame_size[0] * 0.5 + offset[0] * ppp,
+        origin[1] + frame_size[1] * 0.5 + offset[1] * ppp,
+    )
+
+
+def resize_window(win, launch, logical_size=(1100.0, 700.0)):
+    """Resize in native physical pixels and wait for a matching fresh frame."""
+    ins = launch.inspect()
+    native_ppp = float(ins.get("native_pixels_per_point") or inspected_ppp(ins))
+    if not math.isfinite(native_ppp) or native_ppp <= 0.0:
+        raise RuntimeError(f"invalid native pixels_per_point: {native_ppp}")
+    expected = tuple(round(value * native_ppp) for value in logical_size)
+    result = xd("windowsize", win, str(expected[0]), str(expected[1]))
+    if result.returncode != 0:
+        raise RuntimeError(f"xdotool windowsize failed: {result.stderr.strip()}")
+    deadline = time.time() + 20
+    actual = None
+    while time.time() < deadline:
+        png, res = launch.screenshot()
+        actual = (res.get("width"), res.get("height"))
+        if actual == expected:
+            return decode_png(png), res
+        time.sleep(0.5)
+    raise RuntimeError(f"window resize did not reach {expected}; last frame={actual}")
+
+
+def paint_stroke(win, launch):
+    """Plain-primary drag inside the current active UV-view rect."""
     g = win_geom(win)
-    cx, cy = g["WIDTH"] // 2, g["HEIGHT"] // 2
-    pts = [(cx - 150, cy - 60), (cx - 60, cy + 30), (cx + 40, cy - 20), (cx + 150, cy + 50)]
-    cmds = ["mousemove", "--window", win, str(cx - 200), str(cy - 80),
+    ins = launch.inspect()
+    if not any(p.get("active") == "UvView" for p in ins.get("panels", [])):
+        # Compact/fractional layouts can park 2D UV as an inactive tab beside
+        # Viewport. Use the real registry action, then re-read the live rect.
+        launch.client.call("command.run", {"id": "view.viewport_preset_2d"})
+        time.sleep(1.0)
+        ins = launch.inspect()
+    points, uv_rect, ppp, origin = uv_drag_geometry(
+        ins, fallback_origin=(g["X"], g["Y"])
+    )
+    for x, y in points:
+        if not (g["X"] <= x <= g["X"] + g["WIDTH"]
+                and g["Y"] <= y <= g["Y"] + g["HEIGHT"]):
+            raise RuntimeError(f"drag point {(x, y)} escapes X11 window {g}")
+    cmds = ["mousemove", str(round(points[0][0])), str(round(points[0][1])),
             "mousedown", "1", "sleep", "0.3"]
-    for x, y in pts:
-        cmds += ["mousemove", "--sync", "--window", win, str(x), str(y), "sleep", "0.25"]
+    for x, y in points[1:]:
+        cmds += ["mousemove", str(round(x)), str(round(y)), "sleep", "0.25"]
     cmds += ["mouseup", "1"]
-    xd(*cmds, timeout=30)
+    result = xd(*cmds, timeout=30)
+    if result.returncode != 0:
+        raise RuntimeError(f"xdotool UV drag failed: {result.stderr.strip()}")
+    return (f"UV ppp={ppp:g}, origin={origin}, rect={tuple(round(v, 2) for v in uv_rect)}, "
+            f"{len(points)}/{len(points)} drag points inside")
 
 
-def click_at(win, fx, fy):
-    xd("mousemove", "--window", win, str(int(fx)), str(int(fy)),
-       "sleep", "0.3", "click", "1", timeout=20)
+def click_at(fx, fy):
+    result = xd("mousemove", str(round(fx)), str(round(fy)),
+                "sleep", "0.3", "click", "1", timeout=20)
+    if result.returncode != 0:
+        raise RuntimeError(f"xdotool click failed: {result.stderr.strip()}")
 
 
 def make_project(dirpath):
@@ -272,6 +452,12 @@ class Launch:
             self.env[key] = str(p)
         self.token = secrets.token_hex(24)
         self.env["UMBER_CONTROL_TOKEN"] = self.token
+        # Checks 1-4 exercise close/recovery/paint/capture behavior, not the
+        # separate first-run Quick Setup flow. Seed only this isolated profile
+        # so the centered setup window cannot intercept the smoke's strokes.
+        prefs = xdg / "data" / "umber"
+        prefs.mkdir(parents=True, exist_ok=True)
+        (prefs / "preferences").write_text("nav=painter\n")
         self.port = free_port() if control else None
         args = [str(binary)]
         if mesh_at_start:
@@ -348,6 +534,51 @@ def wait_dirty(launch, timeout=20):
 # the four checks
 # --------------------------------------------------------------------------
 
+def coordinate_self_checks():
+    """Pure coordinate pins; no app, GPU, display, or external packages."""
+    def inspect_fixture(ppp, origin, rect=(40.0, 30.0, 440.0, 530.0)):
+        return {
+            "pixels_per_point": ppp,
+            "native_pixels_per_point": ppp,
+            "content_origin": list(origin) if origin is not None else None,
+            "panels": [{"active": "UvView", "rect": list(rect)}],
+        }
+
+    # Two logical window sizes crossed with native 1x, fractional, and 2x.
+    # Every synthesized pointer position must stay in the transformed UV view.
+    for width, height in ((1280.0, 800.0), (1100.0, 700.0)):
+        for ppp in (1.0, 1.34375, 2.0):
+            ins = inspect_fixture(
+                ppp, (17.0, 23.0), (40.0, 30.0, width * 0.8, height * 0.75)
+            )
+            points, uv_rect, _, _ = uv_drag_geometry(ins)
+            assert len(points) == 5
+            for x, y in points:
+                assert uv_rect[0] <= x <= uv_rect[2]
+                assert uv_rect[1] <= y <= uv_rect[3]
+
+    points, _, _, _ = uv_drag_geometry(inspect_fixture(1.0, (0.0, 0.0)))
+    assert points[0] == (171.25, 223.75)
+    points, _, _, _ = uv_drag_geometry(inspect_fixture(1.34375, (11.0, 13.0)))
+    assert math.isclose(points[0][0], 241.1171875, abs_tol=1e-9)
+    assert math.isclose(points[0][1], 313.6640625, abs_tol=1e-9)
+
+    one_x = inspect_fixture(1.0, (0.0, 0.0))
+    assert quit_button_point(one_x, (1280, 800), "cancel") == (634.0, 439.0)
+    assert quit_button_point(one_x, (1280, 800), "discard") == (570.0, 439.0)
+    fractional = inspect_fixture(1.34375, None)
+    assert quit_button_point(
+        fractional, (1478, 941), "cancel", fallback_origin=(11.0, 13.0)
+    ) == (741.9375, 535.90625)
+    assert quit_button_point(
+        fractional, (1478, 941), "discard", fallback_origin=(11.0, 13.0)
+    ) == (655.9375, 535.90625)
+    two_x = inspect_fixture(2.0, (10.0, 20.0))
+    assert quit_button_point(two_x, (2200, 1400), "cancel") == (1098.0, 798.0)
+    assert quit_button_point(two_x, (2200, 1400), "discard") == (970.0, 798.0)
+    return 14
+
+
 DIALOG_PIX_THRESHOLD = 800  # frame-diff pixels that count as "dialog drawn"
 
 
@@ -360,19 +591,19 @@ def check1_quit_guard(binary, scratch):
         c = launch.wait_control()
         c.call("project.open", {"path": str(proj_json.parent)})
         c.call("mesh.load", {"path": str(FIXTURE)})
-        win = find_umber_window()
+        win = find_umber_window(pid=launch.proc.pid)
         if not win:
             return "FAIL", "no 'Umber' window found via xdotool"
         xd("windowactivate", "--sync", win)
         xd("key", "b")  # brush tool
         time.sleep(1)
-        paint_stroke(win)
+        paint_stroke(win, launch)
         if not wait_dirty(launch):
             return "FAIL", f"stroke did not dirty the doc; log: {launch.log_tail(200)}"
         base_png, _ = launch.screenshot()
         base = decode_png(base_png)
         hash0 = hashlib.sha256(proj_json.read_bytes()).hexdigest()[:16]
-        xd("windowclose", win)
+        send_wm_delete(win)
         time.sleep(2.5)
         if not launch.alive():
             return "FAIL", "process exited on window close despite dirty doc (quit guard did not intercept)"
@@ -380,24 +611,39 @@ def check1_quit_guard(binary, scratch):
         n, bbox = frame_diff(base, decode_png(shot_png))
         if n < DIALOG_PIX_THRESHOLD or not bbox:
             return "FAIL", f"no quit-guard dialog in frame after close (diff={n}px); alive=True"
-        # Cancel is the rightmost of the three buttons at the dialog's foot.
-        cx = bbox[0] + (bbox[2] - bbox[0]) * 0.85
-        cy = bbox[1] + (bbox[3] - bbox[1]) * 0.80
+        # Dismissal is judged in the dialog's title/body region only. Global
+        # diff can stay nonzero from hover/cursor/render deltas after a real
+        # Cancel (measured: 1437px at ppp=1.34375 with OCR confirming dismissal).
+        dialog_text_rect = (
+            bbox[0], bbox[1], bbox[2], bbox[1] + int((bbox[3] - bbox[1]) * 0.6)
+        )
+        # Measured at 1280x800/ppp=1: frame_center=(640,400),
+        # Cancel=(634,439) offset=(-6,+39), Discard=(570,439)
+        # offset=(-70,+39). Current ppp and frame size drive both clicks.
+        g = win_geom(win)
+        ins = launch.inspect()
+        cx, cy = quit_button_point(
+            ins, (base[0], base[1]), "cancel", fallback_origin=(g["X"], g["Y"])
+        )
         cancelled = False
         n2 = n
         for _ in range(3):
-            click_at(win, cx, cy)
+            click_at(cx, cy)
             time.sleep(1.2)
             if not launch.alive():
                 return "FAIL", "process exited after clicking Cancel (should stay alive)"
-            n2, _ = frame_diff(base, decode_png(launch.screenshot()[0]))
+            after = decode_png(launch.screenshot()[0])
+            n2 = frame_diff_region(base, after, dialog_text_rect)
             if n2 < DIALOG_PIX_THRESHOLD:
                 cancelled = True
                 break
         if not cancelled:
-            return "FAIL", f"Cancel click did not dismiss the dialog (diff still {n2}px), process alive"
-        # Second close -> Discard (middle button) -> quit proceeds.
-        xd("windowclose", win)
+            return "FAIL", f"Cancel click did not dismiss the dialog text (region diff still {n2}px), process alive"
+
+        # Rebase after a real resize: Discard must use the new frame center,
+        # not ratios carried over from the initial window geometry.
+        base, resized = resize_window(win, launch)
+        send_wm_delete(win)
         time.sleep(2.5)
         if not launch.alive():
             return "FAIL", "process exited on second close (guard should ask again while dirty)"
@@ -405,12 +651,15 @@ def check1_quit_guard(binary, scratch):
         n3, bbox = frame_diff(base, decode_png(shot_png))
         if n3 < DIALOG_PIX_THRESHOLD or not bbox:
             return "FAIL", f"dialog did not reappear on second close (diff={n3}px)"
-        cx = bbox[0] + (bbox[2] - bbox[0]) * 0.50
-        cy = bbox[1] + (bbox[3] - bbox[1]) * 0.80
+        g = win_geom(win)
+        ins = launch.inspect()
+        dx, dy = quit_button_point(
+            ins, (base[0], base[1]), "discard", fallback_origin=(g["X"], g["Y"])
+        )
         clicked_discard = False
         rc = None
         for _ in range(3):
-            click_at(win, cx, cy)
+            click_at(dx, dy)
             try:
                 rc = launch.proc.wait(15)
                 clicked_discard = True
@@ -423,8 +672,9 @@ def check1_quit_guard(binary, scratch):
         if hash1 != hash0:
             return "FAIL", f"project.json changed on disk across dirty-quit ({hash0} -> {hash1})"
         return "PASS", (f"dirty close intercepted (dialog diff={n}px), Cancel kept pid "
-                        f"{launch.proc.pid} alive and dialog dismissed, Discard quit rc={rc}, "
-                        f"project.json sha {hash0} unchanged")
+                        f"{launch.proc.pid} alive at ({cx:.2f},{cy:.2f}), resized frame "
+                        f"{resized.get('width')}x{resized.get('height')}, Discard quit "
+                        f"rc={rc} at ({dx:.2f},{dy:.2f}), project.json sha {hash0} unchanged")
     finally:
         launch.close()
 
@@ -432,7 +682,7 @@ def check1_quit_guard(binary, scratch):
 def check2_sigterm(binary, scratch):
     launch = Launch(binary, scratch, "c2", control=False, mesh_at_start=True)
     try:
-        win = find_umber_window(timeout=90) if have_xdotool() else None
+        win = find_umber_window(timeout=90, pid=launch.proc.pid) if have_xdotool() else None
         if not win:
             time.sleep(20)  # no xdotool/window visibility: give GPU startup a beat
         pid = launch.proc.pid
@@ -462,13 +712,14 @@ def check3_keyboard_stroke_sidecar(binary, scratch):
         c = launch.wait_control()
         c.call("project.open", {"path": str(proj_json.parent)})
         c.call("mesh.load", {"path": str(FIXTURE)})
-        win = find_umber_window()
+        win = find_umber_window(pid=launch.proc.pid)
         if not win:
             return "FAIL", "no 'Umber' window found via xdotool"
         xd("windowactivate", "--sync", win)
         xd("key", "b")
         time.sleep(1)
-        paint_stroke(win)
+        _, resized = resize_window(win, launch)
+        stroke_info = paint_stroke(win, launch)
         if not wait_dirty(launch):
             return "FAIL", f"xdotool stroke did not set dirty; log: {launch.log_tail(200)}"
         c.call("command.run", {"id": "file.save_project"})
@@ -481,7 +732,9 @@ def check3_keyboard_stroke_sidecar(binary, scratch):
         if not sidecars:
             return "FAIL", f"dirty=True after stroke but no paint/ sidecar PNG after save; log: {launch.log_tail(200)}"
         names = ", ".join(str(p.relative_to(proj_json.parent)) for p in sidecars)
-        return "PASS", f"xdotool stroke -> ui.inspect dirty=True; file.save_project wrote sidecar(s): {names}"
+        return "PASS", (f"xdotool stroke -> ui.inspect dirty=True; file.save_project wrote "
+                        f"sidecar(s): {names}; resized={resized.get('width')}x"
+                        f"{resized.get('height')}, {stroke_info}")
     finally:
         launch.close()
 
@@ -534,10 +787,17 @@ def main():
                     help="path to the umber binary (default: %(default)s)")
     ap.add_argument("--dry-run", action="store_true",
                     help="print the plan for checks 1-4 and launch nothing")
-    ap.add_argument("--scratch-root", default=None,
+    ap.add_argument("--coordinate-self-check", action="store_true",
+                    help="run pure UV/quit coordinate regression checks")
+    ap.add_argument("--scratch-root", "--scratch", default=None,
                     help="parent dir for the per-run scratch dir (default: mkdtemp)")
     ap.add_argument("--keep", action="store_true", help="keep the scratch dir after the run")
     args = ap.parse_args()
+
+    if args.coordinate_self_check:
+        count = coordinate_self_checks()
+        print(f"COORDINATE SELF-CHECK: PASS {count} cases")
+        return 0
 
     binary = Path(args.binary)
     if args.dry_run:
