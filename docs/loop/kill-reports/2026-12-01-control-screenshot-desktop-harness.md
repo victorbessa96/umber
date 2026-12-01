@@ -1,6 +1,6 @@
 # 2026-12-01 control screenshot + desktop harness
 
-Status: REVIEW SHIP (`deleg_dfc0f093`, zero findings); landing in progress. The origin hash and remote read-back are recorded below after `safe-push.py`.
+Status: LANDED. Implementation `09701764`; session-receipt correction `f37a80fd`; origin/master verified at `f37a80fdd78ea332a229545d84b064b72c3bcf08`.
 
 ## Scope
 
