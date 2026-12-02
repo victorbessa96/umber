@@ -3524,6 +3524,17 @@ impl BakesPanel {
         );
     }
 
+    /// Whether one planned (set × tile) job has any raster geometry.
+    /// Unmapped meshes keep the historical whole-mesh behavior; a mapped
+    /// set whose submesh owns no triangle in the job's tile must SKIP the
+    /// job instead of failing the whole bake with an empty position map.
+    fn raster_job_has_geometry(raster: Option<&umber_mesh::MeshData>, job: &BakeJob) -> bool {
+        match raster {
+            None => true,
+            Some(mesh) => !umber_mesh::triangles_for_tile(mesh, job.tile).is_empty(),
+        }
+    }
+
     /// Resolves output paths per set and spawns the worker: one job per
     /// (set × planned job) plus one skew file per (set × skew tile). The
     /// per-set fan-out writes the shared bake under each enabled set's
@@ -3569,12 +3580,16 @@ impl BakesPanel {
                 } else {
                     self.output_path_for(set, job.selection)
                 };
-                jobs.push((
-                    *job,
-                    path,
-                    set.clone(),
-                    set_raster_meshes[set_index].clone(),
-                ));
+                let raster = set_raster_meshes[set_index].as_ref();
+                if !Self::raster_job_has_geometry(raster, job) {
+                    // A two-material UDIM prop normally has Body on one tile
+                    // and Hilt on another. Baking every enabled set over every
+                    // selected tile must not turn the empty cross pairs into
+                    // a failed "mesh has no triangles to rasterize" bake.
+                    log::info!("bake skip: set {set} has no triangles in tile {}", job.tile);
+                    continue;
+                }
+                jobs.push((*job, path, set.clone(), raster.cloned()));
             }
             for tile in &dispatch.skew_tiles {
                 let path = if dispatch.plan.tiled {
@@ -6020,6 +6035,35 @@ mod tests {
             ]
         );
         assert!(plan.tiled);
+    }
+
+    #[test]
+    fn empty_set_tile_jobs_are_not_bakeable() {
+        // Two materials in different UDIM tiles: Body owns tile 1001,
+        // Hilt owns tile 1002. The per-set fan-out must skip the empty
+        // cross pairs instead of failing the whole bake.
+        let mesh = umber_mesh::MeshData {
+            positions: vec![[0.0; 3]; 4],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.5, 0.5], [0.7, 0.5], [0.5, 0.7], [1.5, 0.5]],
+            indices: vec![0, 1, 2, 3, 1, 2],
+            material_names: vec!["Body".into(), "Hilt".into()],
+            triangle_materials: vec![0, 1],
+        };
+        let body = mesh.submesh_for_material(0);
+        let hilt = mesh.submesh_for_material(1);
+        let ao = |tile| BakeJob {
+            selection: BakeSelection::Ao,
+            tile,
+            source: BakeSource::Tile,
+        };
+        assert!(BakesPanel::raster_job_has_geometry(Some(&body), &ao(1001)));
+        assert!(!BakesPanel::raster_job_has_geometry(Some(&body), &ao(1002)));
+        assert!(!BakesPanel::raster_job_has_geometry(Some(&hilt), &ao(1001)));
+        assert!(BakesPanel::raster_job_has_geometry(Some(&hilt), &ao(1002)));
+        // Unmapped meshes keep the old whole-mesh behavior everywhere.
+        assert!(BakesPanel::raster_job_has_geometry(None, &ao(1001)));
+        assert!(BakesPanel::raster_job_has_geometry(None, &ao(1002)));
     }
 
     #[test]
