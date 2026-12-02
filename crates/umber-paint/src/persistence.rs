@@ -2461,6 +2461,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Material auto-mapping adopts existing tiles into newly named sets.
+    /// The set must take the target's real size, or the save records the
+    /// default 4096 and reopen skips the existing non-default PNG.
+    #[test]
+    fn material_adoption_preserves_non_default_target_size_on_save_reopen() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let mut paint =
+            paint_state::PaintState::with_target_size(device.clone(), queue.clone(), 64)
+                .expect("paint builds");
+        let before = pattern_bytes(64, 64, 11);
+        assert!(paint.publish_fill(1001, 64, 64, before.clone()));
+        paint.process_pending().expect("upload lands");
+
+        paint.assign_tile_to_set(1001, "Body");
+        assert_eq!(paint.size_of_set("Body"), (64, 64));
+        assert_eq!(paint.quick_mask_for_tile(1001).dimensions(), (64, 64));
+        assert_eq!(
+            paint
+                .tile_target(1001)
+                .expect("target stays live")
+                .dimensions(),
+            (64, 64)
+        );
+
+        let dir = unique_temp_dir("material-adopt-size");
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = save_paint_tiles(&mut paint, &dir, &no_live_layers(), &[]);
+        assert_eq!(saved, 1, "the adopted tile persists");
+        let mapping =
+            parse_paint_set_sizes(&std::fs::read_to_string(paint_set_sizes_path(&dir)).unwrap())
+                .expect("the saved per-set mapping parses");
+        assert_eq!(mapping.sizes.get("Body"), Some(&(64, 64)));
+        assert_eq!(mapping.tiles.get(&1001), Some(&"Body".to_string()));
+
+        let mut fresh = paint_state::PaintState::new(device, queue).expect("fresh paint builds");
+        let report = load_paint_tiles_reported(&mut fresh, &dir, &no_live_layers());
+        assert_eq!(report.restored, 1, "the non-default tile reopens");
+        assert!(
+            report.skipped.is_empty(),
+            "no size skip: {:?}",
+            report.skipped
+        );
+        let after = fresh.read_tile(1001).expect("reopened tile reads back");
+        assert_eq!((after.width, after.height), (64, 64));
+        assert_eq!(after.data, before, "reopened pixels are byte-identical");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn two_channels_round_trip_byte_identical_per_channel() {
         let Some((device, queue)) = try_request_device() else {

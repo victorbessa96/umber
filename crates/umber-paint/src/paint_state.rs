@@ -1922,6 +1922,19 @@ impl PaintState {
             .unwrap_or(&self.active_set)
     }
 
+    /// Whether a mesh has been handed over through [`Self::set_mesh`] (the
+    /// seam graph is built). Production mesh load wires this; test-only
+    /// sessions may not.
+    pub fn seam_graph_loaded(&self) -> bool {
+        self.seam_graph.is_some()
+    }
+
+    /// Whether the last [`Self::set_mesh`] mesh spans more than one UDIM
+    /// tile (per-tile stroke routing armed).
+    pub fn is_multi_tile(&self) -> bool {
+        self.multi_tile
+    }
+
     /// The paint-target size of `tile`'s set.
     pub fn tile_size(&self, tile: u16) -> (u32, u32) {
         let name = self.set_of_tile(tile).to_string();
@@ -1964,13 +1977,29 @@ impl PaintState {
             .collect()
     }
 
-    /// Moves `tile` to `set` (registers the set first). Present tiles keep
-    /// their pixels — assignment only steers FUTURE `ensure_tile`
-    /// creations' sizes and the mask the tile gates against; use
-    /// [`Self::resize_set`] to rebuild at the set's size. Drops the tile's
-    /// mask-sync flag (its planes now gate against another set's mask).
+    /// Moves `tile` to `set` (registers the set first). A set first
+    /// registered by this assignment adopts the existing target's actual
+    /// dimensions (and a same-sized quick mask), so material auto-mapping
+    /// never records the default 4096 over an existing non-default target.
+    /// Present tiles keep their pixels — assignment only steers FUTURE
+    /// `ensure_tile` creations' sizes and the mask the tile gates against;
+    /// use [`Self::resize_set`] to rebuild at the set's size. Drops the
+    /// tile's mask-sync flag (its planes now gate against another set's
+    /// mask).
     pub fn assign_tile_to_set(&mut self, tile: u16, set: &str) {
+        let was_known = self.set_sizes.contains_key(set);
         self.ensure_set(set);
+        if !was_known {
+            let existing_size = self
+                .targets
+                .get(&tile)
+                .map(|target| target.base_color.paint_target().dimensions());
+            if let Some((width, height)) = existing_size {
+                self.set_sizes.insert(set.to_string(), (width, height));
+                self.masks
+                    .insert(set.to_string(), QuickMask::new(width, height));
+            }
+        }
         self.tile_sets.insert(tile, set.to_string());
         self.mask_synced.retain(|(_, t, _)| *t != tile);
     }

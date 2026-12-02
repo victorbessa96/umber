@@ -285,5 +285,42 @@ mod tests {
             "the submesh's slots are its own triangles'"
         );
         assert_eq!(hilt.triangle_materials, vec![1; 6]);
+
+        // UDIM re-unwrap: Body owns tile 1001, Hilt owns 1002, and the
+        // islands sit across the u=1 tile boundary with exactly the 2*M
+        // gutter between Body's right edge and Hilt's left edge.
+        use crate::udim::{present_tiles, tile_of_triangle, triangles_for_tile};
+        assert_eq!(present_tiles(&data), vec![1001, 1002]);
+        assert_eq!(
+            tile_of_triangle(&data),
+            [vec![1001u16; 6], vec![1002u16; 6]].concat(),
+            "faces 0-2 -> Body -> 1001; faces 3-5 -> Hilt -> 1002"
+        );
+        assert_eq!(
+            triangles_for_tile(&data, 1001),
+            (0..6).collect::<Vec<u32>>()
+        );
+        assert_eq!(
+            triangles_for_tile(&data, 1002),
+            (6..12).collect::<Vec<u32>>()
+        );
+        assert!(data
+            .uvs
+            .iter()
+            .all(|uv| uv[0] >= 0.0 && uv[0] <= 2.0 && uv[1] >= 0.0 && uv[1] <= 0.5 + 1e-6));
+        let u_of_tri = |tri: usize| {
+            data.indices[3 * tri..3 * tri + 3]
+                .iter()
+                .map(|&i| data.uvs[i as usize][0])
+                .collect::<Vec<f32>>()
+        };
+        let body_max = (0..6).flat_map(u_of_tri).fold(f32::MIN, f32::max);
+        let hilt_min = (6..12).flat_map(u_of_tri).fold(f32::MAX, f32::min);
+        assert!(body_max < 1.0, "Body stays inside tile 1001: {body_max}");
+        assert!(hilt_min > 1.0, "Hilt sits in tile 1002: {hilt_min}");
+        assert!(
+            (hilt_min - body_max - 2.0 / 64.0).abs() < 1e-6,
+            "the u=1 gutter is exactly the two inset margins: {body_max} .. {hilt_min}"
+        );
     }
 }

@@ -162,15 +162,20 @@ impl UvView {
         // every draw + interaction below works in tile-local UV, exactly
         // the single-tile contract, so paint, lasso, path and mirror all
         // route through unchanged.
-        let side = canvas.width().min(canvas.height()).min(if multi {
-            canvas.width().min(canvas.height())
+        let grid_side = canvas.width().min(canvas.height());
+        // In UDIM mode the interaction square is the ACTIVE cell, not the
+        // whole 10x10 grid: `uv_from_pointer` produces tile-local UV, and
+        // seam mirrors carry the stamp into neighbouring tiles. Dividing by
+        // TILE_GRID_N here is what keeps a multi-tile mesh paintable at the
+        // same screen coordinates the wireframe is drawn through `to_screen`.
+        let side = if multi {
+            grid_side / TILE_GRID_N as f32
         } else {
-            f32::INFINITY
-        });
+            grid_side
+        };
         let origin = if multi {
             // The full 10×10 grid occupies the canvas; the active cell
             // is one tenth of it, centered on its grid position.
-            let grid_side = canvas.width().min(canvas.height());
             let grid_origin = egui::Pos2::new(
                 canvas.left() + (canvas.width() - grid_side) / 2.0,
                 canvas.top() + (canvas.height() - grid_side) / 2.0,

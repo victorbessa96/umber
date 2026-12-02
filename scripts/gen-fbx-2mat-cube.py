@@ -2,9 +2,12 @@
 """Generates crates/umber-mesh/tests/assets/cube_2mat_ascii7400.fbx
 (per-set masked bakes' multi-material FBX fixture).
 
-Same unit cube (±1) as gen-fbx-uv-cube.py's UV'd cube (six quads, 3x2
-atlas unwrap, per-face normals), but with TWO materials: faces 0-2
-("Body") and faces 3-5 ("Hilt"), assigned per polygon through a
+Same unit cube (±1) as gen-fbx-uv-cube.py's UV'd cube (six quads, per-face
+normals), but with TWO materials and a 6x1 UDIM strip: faces 0-2 ("Body")
+keep the row-0 cells of tile 1001 (u in [0,1]); faces 3-5 ("Hilt") take the
+row-0 cells of tile 1002 (u in [1,2], v in [0,0.5]), so the Body/Hilt 3D
+seams land on UV islands adjacent across the u=1 tile boundary and a seam
+stroke can mirror 1001 -> 1002. Assigned per polygon through a
 ByPolygon LayerElementMaterial plus the Material->Model connections.
 Deterministic (no timestamps), ASCII FBX 7.4; re-running reproduces
 the committed file byte for byte. No FBX authoring tool runs on the
@@ -32,9 +35,13 @@ MATERIALS = [("Body", 3000), ("Hilt", 3001)]
 FACE_MATERIAL = [0, 0, 0, 1, 1, 1]
 
 def cell_uvs(i):
-    col, row = i % 3, i // 3
-    u0, v0 = col / 3 + M, row / 2 + M
-    u1, v1 = (col + 1) / 3 - M, (row + 1) / 2 - M
+    # 6x1 strip across UDIM tiles 1001/1002, row 0 in both: Body faces
+    # 0-2 keep col = i (u in [0,1]); Hilt faces 3-5 shift one tile right
+    # (u in [1,2]) so their islands sit across the u=1 seam from Body's.
+    col, row = i % 3, 0
+    tile_u = 1.0 if FACE_MATERIAL[i] == 1 else 0.0
+    u0, v0 = tile_u + col / 3 + M, row / 2 + M
+    u1, v1 = tile_u + (col + 1) / 3 - M, (row + 1) / 2 - M
     return [(u0,v0),(u1,v0),(u1,v1),(u0,v1)]
 
 def fmt(xs):

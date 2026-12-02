@@ -3245,10 +3245,31 @@ impl UmberApp {
                     let result = if path.is_file() {
                         self.load_mesh_path(path.clone());
                         match &self.state.mesh_path {
-                            Some(loaded) if *loaded == path => Ok(serde_json::json!({
-                                "loaded": path.display().to_string(),
-                                "vertices": self.state.mesh.as_ref().map(|m| m.vertex_count()),
-                            })),
+                            Some(loaded) if *loaded == path => {
+                                let paint_info = self.state.paint.as_ref().map(|p| {
+                                    let tiles = self
+                                        .state
+                                        .mesh
+                                        .as_ref()
+                                        .map(umber_mesh::udim::present_tiles)
+                                        .unwrap_or_default();
+                                    let mut tile_sets = serde_json::Map::new();
+                                    for tile in tiles {
+                                        tile_sets
+                                            .insert(tile.to_string(), p.set_of_tile(tile).into());
+                                    }
+                                    serde_json::json!({
+                                        "seam_graph": p.seam_graph_loaded(),
+                                        "multi_tile": p.is_multi_tile(),
+                                        "tile_sets": tile_sets,
+                                    })
+                                });
+                                Ok(serde_json::json!({
+                                    "loaded": path.display().to_string(),
+                                    "vertices": self.state.mesh.as_ref().map(|m| m.vertex_count()),
+                                    "paint": paint_info,
+                                }))
+                            }
                             _ => Err(format!(
                                 "mesh failed to load: {} (see the log)",
                                 path.display()
@@ -3358,6 +3379,17 @@ impl UmberApp {
             "layers": layers,
             "dirty": self.state.doc.is_dirty(),
             "mesh": self.state.mesh_path.as_ref().map(|p| p.display().to_string()),
+            "uv_view": self.state.mesh.as_ref().map(|m| {
+                let present = umber_mesh::udim::present_tiles(m);
+                let active = self
+                    .state
+                    .paint
+                    .as_ref()
+                    .map(|p| p.active_tile())
+                    .or_else(|| present.first().copied())
+                    .unwrap_or(umber_mesh::udim::FIRST_TILE);
+                serde_json::json!({ "present_tiles": present, "active_tile": active })
+            }),
             "paint_available": self.state.paint.is_some(),
         })
     }
@@ -3373,6 +3405,28 @@ impl UmberApp {
         }
     }
 
+    /// One paint-session mesh handoff, shared by every mesh entry point
+    /// (picker, `mesh.load`, CLI mesh arg, drop, recovery): active set +
+    /// placeholder adoption + `set_mesh` (seam graph, multi-tile flag,
+    /// per-material tile auto-assignment) + the geometry source for the
+    /// composite coverage cache.
+    fn hand_paint_mesh(
+        paint: &mut paint_state::PaintState,
+        mesh: &umber_mesh::MeshData,
+        parts: &umber_mesh::MeshParts,
+        set_name: &str,
+    ) {
+        paint.set_active_set(set_name);
+        // The boot tile still sits in the placeholder set: the first real
+        // set adopts it, or fills on this mesh stage onto no tile.
+        paint.adopt_placeholder_tiles(set_name);
+        // R-B2 K4 + L5c: the paint session's first mesh source — the seam
+        // graph for seam-aware stamping, the multi-tile router, and the
+        // per-material UDIM auto-assignment all arm here, once per load.
+        paint.set_mesh(mesh);
+        paint.set_geometry_source(Some(std::sync::Arc::new((mesh.clone(), parts.clone()))));
+    }
+
     /// Loads `path` as the session mesh (the picker and a mesh drop on
     /// the window both land here). Failures log; the current mesh stays.
     fn load_mesh_path(&mut self, path: PathBuf) {
@@ -3382,27 +3436,13 @@ impl UmberApp {
                 match self.state.viewport.load_mesh(&self.gpu, &mesh) {
                     Ok(()) => {
                         // The import session set follows the mesh's set
-                        // name (channels kept); the paint session's active
-                        // set follows it too (new tiles join the mesh's
-                        // set — existing tiles keep their sets).
+                        // name (channels kept); the paint session is wired
+                        // through the one shared handoff (active set,
+                        // placeholder tiles, set_mesh, geometry source).
                         let set_name = umber_mesh::texture_set_name(&path, &mesh);
                         self.state.mesh_import.retarget_set(&set_name);
                         if let Some(paint) = self.state.paint.as_mut() {
-                            paint.set_active_set(&set_name);
-                            // The boot tile still sits in the placeholder
-                            // set: the first real set adopts it, or fills
-                            // on this mesh stage onto no tile.
-                            paint.adopt_placeholder_tiles(&set_name);
-                            // R-B2 K4: the paint session's first mesh
-                            // source — the composite geometry gate reads
-                            // the coverage planes off this (K3's
-                            // `set_geometry_source`); each load bumps the
-                            // generation, so a new mesh can never hit the
-                            // previous mesh's cached planes.
-                            paint.set_geometry_source(Some(std::sync::Arc::new((
-                                mesh.clone(),
-                                parts.clone(),
-                            ))));
+                            Self::hand_paint_mesh(paint, &mesh, &parts, &set_name);
                         }
                         self.state.mesh_parts = Some(parts);
                         self.state.mesh = Some(mesh);
@@ -8515,6 +8555,99 @@ mod pool_stage4_tests {
         };
         assert_eq!(io(&mut paint, "Body"), vec![1001]);
         assert_eq!(io(&mut paint, "Hilt"), vec![1002]);
+    }
+
+    #[test]
+    fn load_handoff_wires_set_mesh_and_per_material_tiles() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+                ..Default::default()
+            }))
+        else {
+            return;
+        };
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../umber-mesh/tests/assets/cube_2mat_ascii7400.fbx");
+        let (mesh, parts) = umber_mesh::load_with_parts(&path).expect("fixture loads");
+        assert_eq!(
+            umber_mesh::udim::present_tiles(&mesh),
+            vec![1001, 1002],
+            "the re-unwrapped fixture spans UDIM 1001 and 1002"
+        );
+        // The Body/Hilt 3D edges are UV cuts across the u=1 tile boundary:
+        // the seam graph must contain a cross-tile edge, and a UV point just
+        // inside the tile-1001 side must mirror into tile 1002 (the desktop
+        // seam check's exact premise).
+        let graph = umber_mesh::seam::build_seam_graph(&mesh);
+        assert!(!graph.edges.is_empty(), "fixture has UV seams");
+        let radius_uv = 24.0 * 1.5 / 1024.0; // BRUSH_RADIUS_TEXELS * SEAM_MIRROR_MARGIN / tpv
+        let cross: Vec<&umber_mesh::seam::SeamEdge> = graph
+            .edges
+            .iter()
+            .filter(|e| (e.uv_a[0][0] < 1.0) != (e.uv_b[0][0] < 1.0))
+            .collect();
+        assert!(!cross.is_empty(), "fixture has a seam edge across u=1");
+        let mut proved = false;
+        for e in &cross {
+            let side = if e.uv_a[0][0] < 1.0 { e.uv_a } else { e.uv_b };
+            let mid = [
+                (side[0][0] + side[1][0]) * 0.5,
+                (side[0][1] + side[1][1]) * 0.5,
+            ];
+            let mut q = mid;
+            if q[0] < 1.0 {
+                q[0] = (q[0] - 0.003).max(0.0);
+            }
+            let m = umber_mesh::seam_mirror::mirror_positions(&[q], &graph, radius_uv);
+            eprintln!("SEAMPROBE q={q:?} -> {m:?}");
+            if let Some(first) = m.first() {
+                if first.mirrored[0] > 1.0 && first.mirrored[0] < 2.0 {
+                    // The live app's fresh paint target is 4K, whose mirror
+                    // gate is ~0.0088 UV. The same point must still cross.
+                    let m4k = umber_mesh::seam_mirror::mirror_positions(
+                        &[q],
+                        &graph,
+                        24.0 * 1.5 / 4096.0,
+                    );
+                    assert!(
+                        m4k.first()
+                            .is_some_and(|mm| mm.mirrored[0] > 1.0 && mm.mirrored[0] < 2.0),
+                        "the 4K mirror gate also crosses into 1002: {m4k:?}"
+                    );
+                    proved = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            proved,
+            "a near cross-tile seam point mirrors into tile 1002"
+        );
+        let far = umber_mesh::seam_mirror::mirror_positions(&[[0.50, 0.25]], &graph, radius_uv);
+        assert!(
+            far.is_empty() || far.iter().all(|m| m.mirrored[0] < 1.0),
+            "mid-island point never mirrors across tiles: {far:?}"
+        );
+        let mut paint = paint_state::PaintState::with_target_size(device, queue, 32)
+            .expect("paint state builds");
+        UmberApp::hand_paint_mesh(&mut paint, &mesh, &parts, "cube_2mat_ascii7400");
+        assert!(paint.seam_graph_loaded(), "set_mesh built the seam graph");
+        assert!(paint.is_multi_tile(), "set_mesh armed multi-tile routing");
+        assert_eq!(paint.set_of_tile(1001), "Body");
+        assert_eq!(paint.set_of_tile(1002), "Hilt");
+        assert_eq!(
+            paint.size_of_set("Body"),
+            (32, 32),
+            "the material set adopts the existing target's size, not the 4K default"
+        );
+        assert_eq!(paint.tile_size(1001), (32, 32));
     }
 
     #[test]

@@ -57,9 +57,10 @@ REPO = Path(__file__).resolve().parent.parent
 FIXTURE = REPO / "crates" / "umber-mesh" / "tests" / "assets" / "cube_2mat_ascii7400.fbx"
 DEFAULT_BINARY = REPO / "target" / "debug" / "umber"
 
-# The fixture's two material names double as texture-set names, so mesh
-# load routes tiles 3000/3001 onto the scratch project's sets (see
-# scripts/gen-fbx-2mat-cube.py).
+# The fixture's two material names double as texture-set names, so the
+# re-unwrapped 6x1 strip routes Body -> tile 1001 and Hilt -> tile 1002
+# through set_mesh's per-material auto-assignment (see
+# scripts/gen-fbx-2mat-cube.py and docs/loop/briefs/2026-12-01-seam-fixture.md).
 SET_NAMES = ["Body", "Hilt"]
 
 
@@ -329,6 +330,20 @@ def uv_drag_geometry(ins, fallback_origin=(0.0, 0.0)):
     uv_rect = tuple(
         origin[index % 2] + value * ppp for index, value in enumerate(logical)
     )
+    present = (ins.get("uv_view") or {}).get("present_tiles") or []
+    if len(present) > 1:
+        # Multi-tile UDIM: uv_view's interaction square is the ACTIVE cell,
+        # not the whole leaf. Drag inside Body's face-1 island (u .348-.651,
+        # v .015-.484); the last point sits on the cross-u=1 seam mirror.
+        cell_rect, ppp, origin, _active = active_uv_cell(ins, fallback_origin)
+        w, h = cell_rect[2] - cell_rect[0], cell_rect[3] - cell_rect[1]
+        local = [(0.45, 0.25), (0.50, 0.30), (0.55, 0.25), (0.60, 0.30), (0.6480417, 0.25)]
+        points = [(cell_rect[0] + u * w, cell_rect[3] - v * h) for u, v in local]
+        for point in points:
+            x, y = point
+            if not (cell_rect[0] <= x <= cell_rect[2] and cell_rect[1] <= y <= cell_rect[3]):
+                raise RuntimeError(f"multi-tile drag point {point} escapes active UV cell {cell_rect}")
+        return points, cell_rect, ppp, origin
     cx, cy = (uv_rect[0] + uv_rect[2]) * 0.5, (uv_rect[1] + uv_rect[3]) * 0.5
     dx, dy = 55.0 * ppp, 45.0 * ppp
     points = [
@@ -768,6 +783,129 @@ def check4_screenshot_sanity(binary, scratch):
         launch.close()
 
 
+def active_uv_cell(ins, fallback_origin=(0.0, 0.0)):
+    """Physical X11 rect of the active UDIM cell inside the active UvView leaf.
+
+    Multi-tile UV mode draws the full 10x10 grid in the largest centered
+    square of the leaf; the active tile is one cell (uv_view.rs). The leaf
+    rect from ui.inspect is logical points, so it scales by the effective
+    ppp and shifts by content_origin exactly like the other probes.
+    """
+    panels = ins.get("panels", [])
+    uv = next((p for p in panels if p.get("active") == "UvView"), None)
+    if not uv:
+        raise RuntimeError(f"no active UvView in ui.inspect: {panels}")
+    ppp = inspected_ppp(ins)
+    origin = physical_origin(ins, fallback_origin)
+    logical = [float(v) for v in uv["rect"]]
+    logical[3] -= 24.0  # FOOTER_H: the UV canvas sits above the footer strip
+    w, h = logical[2] - logical[0], logical[3] - logical[1]
+    s = min(w, h) / 10.0
+    ox = logical[0] + (w - s * 10.0) / 2.0
+    oy = logical[1] + (h - s * 10.0) / 2.0
+    active = int((ins.get("uv_view") or {}).get("active_tile", 1001))
+    col, row = (active - 1001) % 10, (active - 1001) // 10
+    left, top = ox + col * s, oy + (10 - 1 - row) * s
+    rect = tuple(origin[i % 2] + v * ppp for i, v in enumerate((left, top, left + s, top + s)))
+    return rect, ppp, origin, active
+
+
+def seam_stroke(win, launch):
+    """Real xdotool drag at the pinned Body-side UV of the cross-u=1 seam.
+
+    Uses the same transformed active-UvView rect as `paint_stroke` (the whole
+    leaf), but places the drag at local UV (0.55 -> 0.6410417, v=0.25): the
+    load_handoff test pins that 0.6410417 mirrors to 1.025625 in tile 1002.
+    """
+    g = win_geom(win)
+    ins = launch.inspect()
+    if not any(p.get("active") == "UvView" for p in ins.get("panels", [])):
+        launch.client.call("command.run", {"id": "view.viewport_preset_2d"})
+        time.sleep(1.0)
+        ins = launch.inspect()
+    _, uv_rect, ppp, origin = uv_drag_geometry(ins, fallback_origin=(g["X"], g["Y"]))
+    active = int((ins.get("uv_view") or {}).get("active_tile", 1001))
+    # begin_stroke arms seam mirroring only when the stroke STARTS inside the
+    # mirror gate. Start on the pinned near-seam point (4K gate ~0.0088 UV),
+    # then wiggle inside Body's face-1 island without leaving the gate.
+    local = [(0.6480417, 0.25), (0.45, 0.25), (0.50, 0.30), (0.6480417, 0.25)]
+    points = [
+        (uv_rect[0] + u * (uv_rect[2] - uv_rect[0]),
+         uv_rect[3] - v * (uv_rect[3] - uv_rect[1]))
+        for u, v in local
+    ]
+    for x, y in points:
+        if not (uv_rect[0] <= x <= uv_rect[2] and uv_rect[1] <= y <= uv_rect[3]):
+            raise RuntimeError(f"seam point {(x, y)} escapes transformed UV viewport {uv_rect}")
+        if not (g["X"] <= x <= g["X"] + g["WIDTH"] and g["Y"] <= y <= g["Y"] + g["HEIGHT"]):
+            raise RuntimeError(f"seam point {(x, y)} escapes X11 window {g}")
+    cmds = ["mousemove", str(round(points[0][0])), str(round(points[0][1])),
+            "mousedown", "1", "sleep", "0.3"]
+    for x, y in points[1:]:
+        cmds += ["mousemove", str(round(x)), str(round(y)), "sleep", "0.25"]
+    cmds += ["mouseup", "1"]
+    result = xd(*cmds, timeout=30)
+    if result.returncode != 0:
+        raise RuntimeError(f"xdotool seam drag failed: {result.stderr.strip()}")
+    return (f"seam UV tile={active} drag ends at local u=0.6480417 v=0.25 (mirror in 1002), ppp={ppp:g}, "
+            f"uv_rect={tuple(round(v, 2) for v in uv_rect)}, {len(points)}/{len(points)} drag points inside")
+
+
+def check_seam_crossing_stroke(binary, scratch):
+    """Real-UI proof: mesh.load wires set_mesh, and a seam-side stroke saves
+    both paint/tile-1001.png and paint/tile-1002.png."""
+    if not have_xdotool():
+        return "FAIL", "xdotool not found on PATH"
+    proj_json = make_project(scratch / "seam" / "project")
+    # Keep the ACTIVE/Body paint target at the fixture's declared 1024px.
+    # A fresh app's default 4K target makes the seam-mirror gate (~0.0088 UV)
+    # smaller than one X11 pixel in the UV cell; 1024 keeps the real-UI
+    # stroke inside it. Hilt is first registered by material assignment and
+    # defaults to 4096; the mixed per-set sizes are intentional and persist.
+    (proj_json.parent / "paint").mkdir(parents=True, exist_ok=True)
+    (proj_json.parent / "paint" / "target_size.txt").write_text("1024x1024\n")
+    launch = Launch(binary, scratch, "seam", control=True)
+    try:
+        c = launch.wait_control()
+        c.call("project.open", {"path": str(proj_json.parent)})
+        loaded = c.call("mesh.load", {"path": str(FIXTURE)})
+        paint = loaded.get("paint") or {}
+        if not (paint.get("seam_graph") and paint.get("multi_tile")):
+            return "FAIL", f"mesh.load did not wire set_mesh: {paint}"
+        tile_sets = {str(k): v for k, v in (paint.get("tile_sets") or {}).items()}
+        if tile_sets != {"1001": "Body", "1002": "Hilt"}:
+            return "FAIL", f"tile_sets wrong after mesh.load: {tile_sets}"
+        win = find_umber_window(pid=launch.proc.pid)
+        if not win:
+            return "FAIL", "no 'Umber' window found via xdotool"
+        xd("windowactivate", "--sync", win)
+        xd("key", "b")
+        time.sleep(1)
+        stroke_info = seam_stroke(win, launch)
+        if not wait_dirty(launch):
+            return "FAIL", f"seam stroke did not dirty the doc; log: {launch.log_tail(200)}"
+        c.call("command.run", {"id": "file.save_project"})
+        wanted = {1001: proj_json.parent / "paint" / "tile-1001.png",
+                  1002: proj_json.parent / "paint" / "tile-1002.png"}
+        deadline = time.time() + 20
+        while time.time() < deadline and not all(p.is_file() for p in wanted.values()):
+            time.sleep(0.5)
+        missing = [t for t, p in wanted.items() if not p.is_file()]
+        if missing:
+            found = sorted(str(p.relative_to(proj_json.parent)) for p in (proj_json.parent / "paint").rglob("*.png"))
+            return "FAIL", f"seam stroke saved only {found}; missing tiles {missing}; log: {launch.log_tail(200)}"
+        stats = {}
+        for t, p in wanted.items():
+            w, h, ncolors = png_stats(p.read_bytes())
+            if ncolors <= 1:
+                return "FAIL", f"tile {t} sidecar is uniform ({w}x{h}, 1 color)"
+            stats[t] = f"{w}x{h}/{ncolors} colors"
+        return "PASS", (f"mesh.load paint={paint}; seam stroke -> dirty=True; save wrote "
+                        f"tile-1001 ({stats[1001]}) and tile-1002 ({stats[1002]}); {stroke_info}")
+    finally:
+        launch.close()
+
+
 CHECKS = [
     ("1 quit-guard dirty close (xdotool close -> Cancel -> Discard)", check1_quit_guard),
     ("2 clean SIGTERM (known PID, exit code recorded)", check2_sigterm),
@@ -787,6 +925,8 @@ def main():
                     help="path to the umber binary (default: %(default)s)")
     ap.add_argument("--dry-run", action="store_true",
                     help="print the plan for checks 1-4 and launch nothing")
+    ap.add_argument("--seam-check", action="store_true",
+                    help="run only the real-UI seam-crossing stroke check (writes tile-1001+tile-1002)")
     ap.add_argument("--coordinate-self-check", action="store_true",
                     help="run pure UV/quit coordinate regression checks")
     ap.add_argument("--scratch-root", "--scratch", default=None,
@@ -800,6 +940,32 @@ def main():
         return 0
 
     binary = Path(args.binary)
+    if args.seam_check:
+        if not binary.is_file():
+            print(f"CHECK SEAM: FAIL binary not found: {binary}")
+            return 4
+        if not FIXTURE.is_file():
+            print(f"CHECK SEAM: FAIL fixture not found: {FIXTURE}")
+            return 4
+        if args.scratch_root:
+            scratch = Path(args.scratch_root)
+            scratch.mkdir(parents=True, exist_ok=True)
+            scratch = Path(tempfile.mkdtemp(prefix="seam-", dir=scratch))
+        else:
+            scratch = Path(tempfile.mkdtemp(prefix="umber-seam-"))
+        print(f"# seam scratch: {scratch}  binary: {binary}")
+        try:
+            try:
+                status, evidence = check_seam_crossing_stroke(binary, scratch)
+            except Exception as e:  # a check that throws is a FAIL, not a crash
+                status, evidence = "FAIL", f"exception: {type(e).__name__}: {e}"
+            print(f"CHECK SEAM: {status} {evidence}", flush=True)
+            return 0 if status == "PASS" else 1
+        finally:
+            if args.keep:
+                print(f"# scratch kept: {scratch}")
+            else:
+                shutil.rmtree(scratch, ignore_errors=True)
     if args.dry_run:
         for line in plan_lines(binary):
             print(line)
