@@ -41,7 +41,7 @@ session.
 5. Repeat dirty; close; click Save… — the save path runs, then the
    app exits.
 
-Result: ____________________
+Result: PASS 2026-12-02 (Razul, Xvfb :98, debug build of `4cbf8667`/`7d97cff3`): `scripts/desktop_checks.py` check 1 — dirty close intercepted (frame diff 89,955 px), real Cancel click kept pid 2051839 alive at (631.94,452.41), window resized to 1478x941, Discard click quit rc=0 at (644.94,522.91), and `project.json` SHA `d6ec27a2ae88a172…` was byte-unchanged on disk.
 
 ## Check 2 — kill -9 autosave recovery (closes C2-3's smoke)
 
@@ -56,7 +56,7 @@ Result: ____________________
      "Recover" button (:813).
 5. Click Recover — the autosaved copy opens with step 1's dab present.
 
-Result: ____________________
+Result: PASS 2026-12-02 (Razul, Xvfb :98, same debug build): real seam stroke dirtied the doc; the autosave snapshot appeared under the redirected `XDG_DATA_HOME/umber/recovery/snapshot` after the 120 s interval (meta `project=…/project`, `mesh=…/cube_2mat_ascii7400.fbx`, both `tile-1001.png`/`tile-1002.png` sidecars present); `kill -9` on pid 2021457; relaunch showed the centered "Recover unsaved work?" dialog, a real click on Recover (pixel-located at (462,477)) logged `loaded mesh: 36 vertices`, `paint restored: 2 tile(s)`, `project loaded: …/recovery/snapshot`, and `ui.inspect` reported `mesh=True dirty=True`. Post-Recover `viewport.screenshot` cropped to the pre-kill active UV cell (rect 362,633,418,689) was byte-identical to the pre-kill crop: 12,544 bytes, 0 diff bytes; the snapshot tile SHA-256s were unchanged after recovery.
 
 ## Check 3 — per-set stacks, the set-switch glue (closes C2-9's check)
 
@@ -72,7 +72,7 @@ Result: ____________________
 4. Save (Ctrl+S); close; reopen the saved file.
    - Expected: both sets' dabs intact after the round-trip.
 
-Result: ____________________
+Result: PASS 2026-12-02 (Razul, Xvfb :98, same debug build): real seam stroke on the re-unwrapped fixture wrote `paint/tile-1001.png` (1024²/2,133 colors, Body) and `paint/tile-1002.png` (4096²/5,031 colors, Hilt); `target_sizes.txt` mapped `tile-1001=Body`, `tile-1002=Hilt`; a fresh process reopened the project, logged `paint restored: 2 tile(s)`, `mesh.load` reported `tile_sets {'1001': 'Body', '1002': 'Hilt'}`, `ui.inspect dirty=False`, and both sidecar SHA-256s were byte-identical before/after reopen (`087e07d6b651…`, `6d70064ec994…`).
 
 A headless variant of this check needs the set-switch glue extracted
 from `main.rs` into a lib fn (the W-C3a plan's §5 tail item 4); until
@@ -126,6 +126,8 @@ direct `umber-cli mcp` child byte-for-byte. Scratch config/state/cache/TMPDIR
 was removed and the app exited on SIGTERM (`rc=-15`). No token values were
 logged. Checks 1–4 remain owed on Bessa's desktop.
 
+Result (revalidated): PASS 2026-12-02 (Razul, Xvfb :98, debug build of `7d97cff3`, app launched `--control <p> --bridge <p>`): wrong token got `{"ok":false,"error":"unauthorized"}` then EOF; authed control answered `ping`, `ui.inspect` (`active_set`/`panels`/`mesh`/`dirty` keys), and `viewport.screenshot` decoded to a 1280x800 PNG with 4,734 colors whose IHDR matched the reply dims; bridge `initialize` returned protocol `2025-06-18` with `serverInfo {name: umber-cli, version: 0.1.0}` and `tools/list` returned 21 tools; SIGTERM exited rc=-15. No token values were logged.
+
 ## Verification of this document
 
 - Labels grep-verified against `assets/i18n/en-US.ftl` on 2026-10-20:
@@ -140,3 +142,4 @@ logged. Checks 1–4 remain owed on Bessa's desktop.
 
 - 2026-11-05: check 5 PARTIAL headless — the app runs on the live Wayland session with XDG redirected; control_call.py smoke of methods/command.list/command.run/viewport.screenshot all PASS after `5f3e33f` (repaint waker). SIGTERM exits 143 (no handler) — check 1's quit-guard evidence on this box. Checks 1-4 (real desktop input) still owed on Bessa's desktop.
 - **2026-11-24 supersession:** check 5 is now a full PASS in the Result above; this older PARTIAL line is history, not current status. Checks 1–4 remain owed on Bessa's desktop.
+- **2026-12-02:** checks 1, 2, 3 and the check-5 revalidation are PASS on Xvfb :98 (Result lines above, real xdotool/control/bridge/kill -9 evidence). Only check 4's Windows real-pen leg remains owed; the 2026-12-02 check-4 run was the Linux Xvfb screenshot-sanity leg, not a Windows pen claim.
