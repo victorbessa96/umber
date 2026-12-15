@@ -2,6 +2,19 @@
 //! on the 0..1 UV square (requirements.md §5: "2D UV view alongside 3D
 //! view (synchronized)" — Wave 2 scope: the wireframe + fit; painting INTO
 //! this view arrives with the paint engine).
+//!
+//! The brush outline (W-A2) mirrors the 3D viewport's painter ring: the
+//! same `brush_cursor::shape`/`paint` look, the active channel's texel
+//! density, and the brush's live size/hardness from `PaintState`. The 2D
+//! view's UV map is linear and tile-local (0..1 across the drawn square),
+//! so the on-screen radius is the brush radius in texels scaled through
+//! the square side via the shared `brush_cursor::screen_radius` helper.
+//! It is shown only with a paint session active, the pointer over the
+//! square, Alt not held, and no lasso/path/vector/handle interaction
+//! owning the pointer. Unlike the 3D exemplar, the projection gate
+//! (`viewport_paints`) does not apply: the UV view paints in both
+//! projection modes. The OS cursor bitmap stays viewport-only; this is
+//! the in-canvas painter fallback ring.
 
 use egui::{Color32, Sense, Stroke, Ui};
 use umber_brush::symmetry::{RADIAL_CENTER, RADIAL_COUNT_MAX, RADIAL_COUNT_MIN};
@@ -195,8 +208,8 @@ impl UvView {
         // The status bar's cursor readout. Read off the raw pointer, not
         // a response: the paint surface and handles registered below sit
         // on top of `response` and would take its hover.
-        self.hover_uv = ui
-            .input(|i| i.pointer.hover_pos())
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+        self.hover_uv = pointer_pos
             .and_then(|pos| uv_from_pointer(square, pos))
             .map(|uv| [uv.x, uv.y]);
 
@@ -215,6 +228,12 @@ impl UvView {
         // primary clicks feed it (lasso points / the single pick) instead
         // of painting — and never start a stroke.
         let tool_armed = tool.as_ref().is_some_and(|t| t.is_armed());
+        // Whether a non-paint UV-view interaction owns the pointer (the
+        // fill lasso, the path/vector editors, or one of their handles).
+        // The brush outline hides while one is active, mirroring the 3D
+        // cursor's tool/drag gate; the path/vector/handle flags are folded
+        // in at the end of the paint block below.
+        let mut tool_owns_pointer = tool_armed;
         // Stroke input: primary-button drag inside the UV square maps to
         // UV space and feeds the paint conditioner. Left-drag orbits in
         // the 3D view; here left-drag paints.
@@ -536,6 +555,11 @@ impl UvView {
             } else if paint.is_stroking() {
                 paint.end_stroke();
             }
+            tool_owns_pointer |= handle_active
+                || path_point_active
+                || path_armed
+                || vector_armed
+                || vector_handle_active;
         }
 
         // The footer (G6): the isolate combo on the left, the
@@ -605,7 +629,7 @@ impl UvView {
             self.inspect_readout = None;
         }
 
-        // Read before `paint` is consumed by the canvas callback below.
+        // Read before the canvas callback reborrows `paint` below.
         let symmetry = paint.as_deref().map(|p| *p.symmetry());
         let mask_texture = paint
             .as_deref()
@@ -622,7 +646,7 @@ impl UvView {
         // texture-display callback, clipped to the UV square, through the
         // display LUT. Drawn beneath the wireframe so strokes show
         // through (the egui-drawn UV wireframe is not LUT-transformed).
-        if let Some(paint) = paint {
+        if let Some(paint) = paint.as_deref_mut() {
             let callback = gpu.texture_display().callback(
                 &gpu.device,
                 paint.paint_target(),
@@ -847,6 +871,28 @@ impl UvView {
                     );
                 }
             }
+        }
+        // The brush outline (W-A2): after the canvas, wireframe, grid and
+        // tool overlays so it stays on top (the 3D cursor's layering
+        // precedent). The same brush size/hardness source as the 3D
+        // cursor — the live PaintState — and the active channel's texel
+        // density. A live stroke keeps the ring on the pointer.
+        let alt_held = ui.input(|i| i.modifiers.alt);
+        let pointer_in_square =
+            pointer_pos.is_some_and(|pos| uv_from_pointer(square, pos).is_some());
+        let outline_shown = brush_outline_shown(
+            pointer_in_square,
+            paint.is_some(),
+            tool_owns_pointer,
+            alt_held,
+        );
+        if let (true, Some(paint), Some(pos)) = (outline_shown, paint.as_deref(), pointer_pos) {
+            use crate::brush_cursor;
+            let texels_per_uv =
+                paint.texels_per_uv_for_channel(paint.active_tile(), paint.active_channel());
+            let radius = uv_brush_radius_px(square, paint.brush_radius_texels(), texels_per_uv);
+            let shape = brush_cursor::shape(radius, paint.brush_hardness());
+            brush_cursor::paint(&painter, pos, shape);
         }
         let _ = response;
     }
@@ -1153,6 +1199,38 @@ pub fn uv_from_pointer(rect: egui::Rect, pos: egui::Pos2) -> Option<egui::Pos2> 
     ))
 }
 
+/// The brush outline's on-screen radius in the 2D UV view: the brush
+/// radius in texels scaled through the drawn square, whose side spans
+/// `texels_per_uv` texels (the active channel's density). The 2D map is
+/// linear and uniform, so a probe of `PROBE_PX` across the square always
+/// spans the same texel count; routing it through the shared
+/// `brush_cursor::texels_spanned` / `screen_radius` helpers keeps the
+/// radius math (including `MAX_RING_PX`) identical to the 3D cursor.
+/// `None` for a degenerate square/density, which `shape` turns into the
+/// crosshair. Mirrors `Viewport::cursor_radius_px`'s helper use.
+fn uv_brush_radius_px(square: egui::Rect, radius_texels: f32, texels_per_uv: f32) -> Option<f32> {
+    use crate::brush_cursor;
+    let probe_uv = brush_cursor::PROBE_PX / square.width();
+    let span = brush_cursor::texels_spanned([0.5, 0.5], [0.5 + probe_uv, 0.5], texels_per_uv)?;
+    Some(brush_cursor::screen_radius(radius_texels, span))
+}
+
+/// Whether the 2D UV view draws the brush outline: a paint session must
+/// exist, the pointer must be over the UV square, Alt must be up (the
+/// clone-source / material-pick chord stands down, mirroring the 3D
+/// cursor's `mods.alt` gate), and no non-paint UV-view interaction
+/// (lasso, path editor, vector editor, or a handle drag) may own the
+/// pointer. A live paint stroke is not an "other" interaction: the ring
+/// follows its pointer.
+fn brush_outline_shown(
+    pointer_in_square: bool,
+    paint_present: bool,
+    other_tool_owns_pointer: bool,
+    alt_held: bool,
+) -> bool {
+    pointer_in_square && paint_present && !other_tool_owns_pointer && !alt_held
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1316,5 +1394,44 @@ mod tests {
         assert_eq!(rgba.len(), 512 * 256 * 4);
         let (size, _) = mask_overlay_rgba(&QuickMask::new(512, 512), 1001);
         assert_eq!(size, [512, 512], "the app's 512² target maps 1:1");
+    }
+
+    #[test]
+    fn uv_brush_radius_scales_texels_through_the_square() {
+        // 1000 texels across a 200 px square = 0.2 px/texel; a 24-texel
+        // brush radius is 4.8 px on screen.
+        let square = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 200.0));
+        let r = uv_brush_radius_px(square, 24.0, 1000.0).expect("measured");
+        assert!((r - 4.8).abs() < 1e-4, "{r}");
+        // 512 texels across a 512 px square = 1 texel/px -> 24 px.
+        let square = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(512.0, 512.0));
+        let r = uv_brush_radius_px(square, 24.0, 512.0).expect("measured");
+        assert!((r - 24.0).abs() < 1e-4, "{r}");
+        // Zoomed in: 512 texels across a 1024 px square = 2 px/texel -> 48 px.
+        let square = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1024.0, 1024.0));
+        let r = uv_brush_radius_px(square, 24.0, 512.0).expect("measured");
+        assert!((r - 48.0).abs() < 1e-4, "{r}");
+        // Absurdly large footprint clamps at the shared MAX_RING_PX.
+        let square = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1e6, 1e6));
+        assert_eq!(
+            uv_brush_radius_px(square, 24.0, 1.0),
+            Some(crate::brush_cursor::MAX_RING_PX)
+        );
+        // Degenerate square or density: no radius (shape -> crosshair).
+        let empty = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(0.0, 0.0));
+        assert_eq!(uv_brush_radius_px(empty, 24.0, 512.0), None);
+        let square = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(512.0, 512.0));
+        assert_eq!(uv_brush_radius_px(square, 24.0, 0.0), None);
+    }
+
+    #[test]
+    fn brush_outline_gates_pointer_paint_alt_and_other_tools() {
+        // Visible only: pointer over the square, paint present, no other
+        // UV-view tool/handle owning the pointer, Alt not held.
+        assert!(brush_outline_shown(true, true, false, false));
+        assert!(!brush_outline_shown(false, true, false, false));
+        assert!(!brush_outline_shown(true, false, false, false));
+        assert!(!brush_outline_shown(true, true, true, false));
+        assert!(!brush_outline_shown(true, true, false, true));
     }
 }
