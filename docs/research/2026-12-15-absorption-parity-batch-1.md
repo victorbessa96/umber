@@ -146,9 +146,17 @@ lighter-process directive's own carve-out).
   test-proven) and `write_preset` (preset_library.rs:297) is a test helper.
   TC #1013 has nothing to fix on the current surface; revisit if a
   user-brush save feature ever lands.
-- **A4 DEFERRED**: the tile-restore trace runs through `app.open_project`
-  (commands.rs:32) into main.rs, which sits inside W-B2's active lock wall;
-  the read-only trace re-runs after W-B2 lands. The loader-eagerness
-  question stands.
+- **A4 CLOSED (supersedes the same-day deferral — the trace area never
+  overlapped the claw's edits)**: the loader IS eager. `open_project_at`
+  (main.rs:4823) runs `load_paint_tiles_reported` (persistence.rs:1383)
+  synchronously at open for EVERY set — "planes of parked sets load too" —
+  plus `load_quick_masks` (:1961) in the same pass. That is precisely TC
+  #994/#519's pain (slow large-project opens; streaming tile payloads).
+  → **ABSORB-candidate confirmed (bounded)**: lazy per-tile decode + shared
+  streaming payload reads, keeping the no-stale-pixel-state invariants
+  (parked-set planes, mask pruning against live ids). The engine already
+  materializes planes on first touch (record_paint_capture docs) — the
+  natural lazy seam exists. Kill name when dispatched: W-B4 (B3 reserved
+  for the B9 mask-fill brief).
 - **C5 UNCHANGED**: DEFERRED-RUNTIME (16-bit normals + curvature-at-size
   goldens).
