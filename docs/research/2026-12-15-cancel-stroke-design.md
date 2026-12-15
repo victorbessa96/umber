@@ -116,7 +116,7 @@ stroking is unchanged.
 
 ## Implementation delta (2026-12-15, landed with W-B2)
 
-Three deviations from the original spec text, recorded per the brief's
+Five deviations from the original spec text, recorded per the brief's
 "design note wins, differences go in the report" rule:
 
 1. `cancel_stroke()` returns `bool` (not void): the retouch no-op ruling
@@ -134,6 +134,20 @@ Three deviations from the original spec text, recorded per the brief's
    (a)-(e) carry the semantics (all four landed and pass); the Esc
    binding + precedence guards in `main.rs` are compile- and suite-
    verified. A pointer-drag journey harness is an owed follow-up.
+
+4. Layer-mask strokes are a documented v1 no-op (review F1): their dabs
+   stamp the mask plane synchronously outside the capture path
+   (`layer_mask_event` returns before `capture_paint_event`), so the
+   capture holds no tiles to restore. They join the retouch class and
+   `cancel_stroke` returns `false` for them. A before-snapshot for layer
+   masks is the owed follow-up. (The original spec's "layer-mask strokes
+   ride the paint capture" claim was wrong — recorded here per the
+   differences rule.)
+5. The reset set mirrors `end_stroke` (which leaves `stroke_near_seam`,
+   `stroke_symmetry`, `stroke_owner` for the next `begin_stroke_styled`
+   to overwrite), NOT Engine API item 4's literal list (review F6). Safe
+   and consistent with the committed-stroke path; the code comment says
+   so.
 
 Also: the app-side clear runs once per frame at the top of `ui()` on
 `!primary_down` (covers both views' release paths and the release-

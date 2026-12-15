@@ -45,9 +45,11 @@ section records the three deviations).
 - (a) `cancel_stroke_restores_committed_content_and_records_nothing` —
   committed stroke 1 preserved byte-exact through cancelled stroke 2;
   `stroke_len()` unchanged.
-- (b)+(e) `cancel_stroke_without_a_live_stroke_is_a_noop` — no-op cancel,
+- (b) `cancel_stroke_without_a_live_stroke_is_a_noop` — no-op cancel,
   fresh-stroke cancel, double-cancel no-op, latch refuses re-stroke,
-  `clear_stroke_cancel` re-arms.
+  `clear_stroke_cancel` re-arms. (Review F3: seam (e)'s bounds-mismatch
+  half and (d)'s owner-mismatch half were inspection-only at first
+  landing; the fix round forged both — see the Review-round section.)
 - (c) `cancel_stroke_restores_a_quick_mask_stroke_without_an_event` —
   generation byte-back to pre-stroke; `pending_mask_events` empty.
 - (d) `cancel_stroke_tolerates_a_vanished_plane_loudly` — forged
@@ -95,12 +97,47 @@ owed.
   handle Esc internally; the frame guard covers the flyout and brush popup
   only. A palette-open-during-stroke Esc would close the palette AND cancel
   the stroke. Edge recorded, accepted for v1.
-- Control-channel paint commands while latched: they route through the
-  gated live begins and would be refused until release (a few frames). Edge
-  recorded, accepted.
+- (Removed by review F2 — the recorded edge does not exist: no
+  control-channel command begins a stroke; grep-verified across
+  commands.rs / actions.rs / toolbar.rs, and the drain_control arms are
+  Inspect / Screenshot / ListCommands / JobStatus / RunCommand /
+  LoadMesh. The gated begins are live-pointer paths only.)
 
 ## Owed
 
-- Pointer-drag journey harness (or an app-level seam for the Esc binding).
+- Pointer-drag journey harness (or an app-level seam for the Esc
+  binding).
 - Retouch-stroke cancel (needs a before-capture on the retouch path).
+- Layer-mask-stroke cancel (needs a before-snapshot on the layer-mask
+  path — review F1; v1 is a documented no-op returning `false`).
 - Runtime dogfood confirmation once the binary rebuilds.
+
+## Review round (2026-12-15, subagent seat, FIX-FIRST → fixed)
+
+Verdict: FIX-FIRST (one MAJOR, two MINOR, three NIT); artifact:
+`docs/loop/reviews/2026-12-15-wb2-subagent-review.md`. Disposition:
+
+- F1 (MAJOR, layer-mask cancel gap): FIXED — `cancel_stroke` now returns
+  `false` for layer-mask strokes (`stroke_mask_layer.is_some()`),
+  joining the retouch no-op class; the doc's "ride the paint capture"
+  claim was wrong (their dabs stamp outside the capture path) and is
+  corrected in code and in the design note's delta item 4.
+- F2 (MINOR, phantom control-channel edge): FIXED — the UNVERIFIED item
+  is removed (the reviewer's grep stands: no control command begins
+  strokes).
+- F3 (MINOR, over-labeled seams): FIXED — test (d) now forges the
+  owner-mismatch skip AND the bounds-mismatch skip (oversized rect
+  against a real plane); the "(b)+(e)" label is corrected.
+- F4 (NIT, vacuous-pass risk): FIXED — test (a) pins
+  `staged_batch_count_for(1001) > 0` before the cancel; test (c) pins
+  the mask generation having left `gen_before` mid-drag.
+- F5 (NIT, retouch-during-flyout/popup Esc): ACCEPTED + recorded —
+  `cancel_stroke` returns `false` for retouch, so the flyout/popup Esc
+  handlers fire during a live retouch stroke while the stroke continues
+  (the fall-through ruling).
+- F6 (NIT, reset-set deviation unrecorded): FIXED — design-note delta
+  item 5 records it (cancel mirrors `end_stroke`'s reset set, not the
+  note's item-4 list).
+
+Accepted edges added: retouch stroke + flyout/popup Esc → handlers fire,
+stroke continues (F5). The fix round re-batteries before landing.

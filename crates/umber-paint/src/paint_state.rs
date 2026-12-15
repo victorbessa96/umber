@@ -4997,7 +4997,9 @@ impl PaintState {
     /// Mask-mode strokes restore the begin-time snapshot through
     /// [`Self::restore_quick_mask`] and push NO `MaskUndoEvent` (the
     /// quick-mask undo kill's mechanism, minus the event); layer-mask
-    /// strokes ride the paint capture like any other. The
+    /// strokes are a documented v1 no-op (review F1): their dabs stamp
+    /// the mask plane synchronously outside the capture path, so they
+    /// join the retouch class and return `false`. The
     /// owner-deleted-mid-stroke boundary ([m7]) is tolerated: a vanished
     /// plane skips loudly here and the per-frame census owns retirement —
     /// cancel never double-retires.
@@ -5015,6 +5017,15 @@ impl PaintState {
         if self.retouch.is_some() {
             // v1 no-op by ruling (design note): retouch strokes keep
             // running to release; nothing is recorded or dropped.
+            return false;
+        }
+        if self.stroke_mask_layer.is_some() {
+            // Review F1: a layer-mask stroke's dabs stamp the mask plane
+            // synchronously OUTSIDE the capture path (layer_mask_event
+            // returns before capture_paint_event), so the capture holds
+            // no tiles to restore. v1 joins the retouch no-op class: the
+            // stroke runs to release; Esc falls through. A before-
+            // snapshot for layer masks is the owed follow-up.
             return false;
         }
         // Mask-mode / quick-mask stroke: restore the snapshot, push no
@@ -12510,6 +12521,12 @@ mod tests {
         state.extend_stroke(emath::pos2(0.72, 0.25));
         state.extend_stroke(emath::pos2(0.74, 0.3));
         assert!(state.is_stroking());
+        // Review F4: pin that the staging pipeline actually produced
+        // batches for this tile (non-vacuous restore).
+        assert!(
+            state.staged_batch_count_for(1001) > 0,
+            "stroke staging produced batches"
+        );
         assert!(state.cancel_stroke(), "a paint stroke cancels");
         assert!(!state.is_stroking());
         state.process_pending().expect("uploads settle");
@@ -12562,6 +12579,12 @@ mod tests {
         state.extend_stroke(emath::pos2(0.5, 0.55));
         state.extend_stroke(emath::pos2(0.6, 0.6));
         assert!(state.is_stroking());
+        // Review F4: the mask stroke stamped before the cancel
+        // (QuickMask::stamp bumps the generation) — non-vacuous.
+        assert!(
+            state.quick_mask().generation() > gen_before,
+            "the mask stroke stamped mid-drag"
+        );
         assert!(state.cancel_stroke(), "a mask-mode stroke cancels");
         assert!(!state.is_stroking());
         assert_eq!(
@@ -12607,6 +12630,45 @@ mod tests {
         );
         state.paint_capture = Some(PaintStrokeCapture { tiles });
         assert!(state.cancel_stroke(), "the stroke still closes");
+        assert!(!state.is_stroking());
+        assert!(state.paint_capture.is_none(), "the capture is dropped");
+        // Review F3: the owner-mismatch skip, forged the same way.
+        state.stroking = true;
+        state.stroke_owner = PlaneOwner::Layer(4242);
+        let mut mismatched = BTreeMap::new();
+        mismatched.insert(
+            (PlaneOwner::Layer(99), 1001u16), // key owner != stroke owner
+            PaintTileCapture {
+                before: RgbaBuffer::transparent(512, 512),
+                dirty: Some(DirtyRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: 64,
+                    y1: 64,
+                }),
+            },
+        );
+        state.paint_capture = Some(PaintStrokeCapture { tiles: mismatched });
+        assert!(state.cancel_stroke(), "owner mismatch still closes");
+        // Review F3: the bounds-mismatch skip against a REAL plane
+        // (tile 1001, Base owner): an oversized rect skips loudly.
+        state.stroking = true;
+        state.stroke_owner = PlaneOwner::Base;
+        let mut oversized = BTreeMap::new();
+        oversized.insert(
+            (PlaneOwner::Base, 1001u16),
+            PaintTileCapture {
+                before: RgbaBuffer::transparent(512, 512),
+                dirty: Some(DirtyRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: 9999,
+                    y1: 9999,
+                }),
+            },
+        );
+        state.paint_capture = Some(PaintStrokeCapture { tiles: oversized });
+        assert!(state.cancel_stroke(), "bounds mismatch still closes");
         assert!(!state.is_stroking());
         assert!(state.paint_capture.is_none(), "the capture is dropped");
     }
