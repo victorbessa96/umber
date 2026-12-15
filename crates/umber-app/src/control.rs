@@ -20,6 +20,11 @@
 //! `{"id", "method", "params"}`; replies `{"id", "ok": true, "result"}` or
 //! `{"id", "ok": false, "error"}`. The first request on every connection
 //! must be `auth`.
+//!
+//! Logging: rejections and handler failures log via `log::warn!` /
+//! `log::debug!` with the listening port and (when known) the method id —
+//! never the token value or a full request payload. [`BridgeControl`]'s
+//! `Debug` redacts `token`, and the server structs do not implement `Debug`.
 
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -33,6 +38,13 @@ use serde_json::{json, Value};
 
 pub use umber_core::control::TOKEN_ENV;
 use umber_core::control::{self, ConnectionLimiter, LineRead};
+
+/// Clip a client-supplied string for log lines (review W-A1: request lines
+/// are bounded only by `MAX_REQUEST_BYTES` = 8 MiB; unbounded warn lines
+/// would be log amplification from a loopback client).
+fn log_clip(s: &str) -> String {
+    s.chars().take(64).collect()
+}
 
 /// The methods v2 answers besides `auth`. `ui.inspect` and
 /// `viewport.screenshot` execute on the UI thread (see [`ControlRequest`]).
@@ -202,6 +214,8 @@ fn accept_loop(
                     let token = token.clone();
                     let requests = requests.clone();
                     let repaint = repaint.clone();
+                    // Best-effort connector spawn: the listener keeps running
+                    // even if the OS refuses a thread for this connection.
                     let _ = std::thread::Builder::new()
                         .name("umber-control-conn".into())
                         .spawn(move || {
@@ -219,6 +233,7 @@ fn accept_loop(
 /// the right token. Replies on the wire either way; returns false when the
 /// connection is closed (bad token, malformed first line, EOF).
 fn auth_first(reader: &mut BufReader<TcpStream>, writer: &mut TcpStream, token: &str) -> bool {
+    let port = writer.local_addr().map(|a| a.port()).unwrap_or(0);
     let mut line = String::new();
     if !matches!(
         control::read_bounded_line(reader, &mut line),
@@ -229,6 +244,8 @@ fn auth_first(reader: &mut BufReader<TcpStream>, writer: &mut TcpStream, token: 
     let req = match serde_json::from_str::<Value>(&line) {
         Ok(v) => v,
         Err(_) => {
+            log::warn!("control channel port {port}: malformed json in auth request");
+            // Best-effort error reply: a closed peer socket is not an error.
             let _ = control::write_json_line(
                 writer,
                 &json!({"id": Value::Null, "ok": false, "error": "malformed json"}),
@@ -243,12 +260,22 @@ fn auth_first(reader: &mut BufReader<TcpStream>, writer: &mut TcpStream, token: 
         .and_then(Value::as_str)
         .unwrap_or("");
     if method != "auth" || !control::token_matches(token, supplied) {
+        if method == "auth" {
+            log::warn!("control channel port {port}: auth rejected: token mismatch");
+        } else {
+            let method_dbg = log_clip(method);
+            log::warn!(
+                "control channel port {port}: auth rejected: first method was not `auth` (method={method_dbg:?})"
+            );
+        }
+        // Best-effort error reply: a closed peer socket is not an error.
         let _ = control::write_json_line(
             writer,
             &json!({"id": id, "ok": false, "error": "unauthorized"}),
         );
         return false;
     }
+    // Best-effort auth-ok reply: if the peer closed, its next read fails.
     let _ = control::write_json_line(
         writer,
         &json!({"id": id, "ok": true, "result": {"app": "umber-app", "version": env!("CARGO_PKG_VERSION")}}),
@@ -263,6 +290,7 @@ fn handle_conn(
     requests: &Sender<ControlRequest>,
     repaint: &egui::Context,
 ) {
+    // Socket option: best-effort, not fatal if the kernel refuses it.
     let _ = stream.set_nodelay(true);
     let mut reader = match stream.try_clone() {
         Ok(s) => BufReader::new(s),
@@ -278,6 +306,11 @@ fn handle_conn(
         match control::read_bounded_line(&mut reader, &mut line) {
             Ok(LineRead::Line) => {}
             Ok(LineRead::TooLong) => {
+                log::warn!(
+                    "control channel port {port}: request over {}-byte limit",
+                    control::MAX_REQUEST_BYTES
+                );
+                // Best-effort error reply: a closed peer socket is not an error.
                 let _ = control::write_json_line(
                     &mut writer,
                     &json!({"id": Value::Null, "ok": false, "error": format!("request over {}-byte limit", control::MAX_REQUEST_BYTES)}),
@@ -289,6 +322,8 @@ fn handle_conn(
         let req = match serde_json::from_str::<Value>(&line) {
             Ok(v) => v,
             Err(_) => {
+                log::warn!("control channel port {port}: malformed json request line");
+                // Best-effort error reply: a closed peer socket is not an error.
                 let _ = control::write_json_line(
                     &mut writer,
                     &json!({"id": Value::Null, "ok": false, "error": "malformed json"}),
@@ -306,6 +341,8 @@ fn handle_conn(
                 match forward_ui(requests, repaint, |reply| ControlRequest::Inspect { reply }) {
                     Ok(v) => v,
                     Err(e) => {
+                        log::warn!("control channel port {port}: ui.inspect failed: {e}");
+                        // Best-effort error reply: a closed peer socket is not an error.
                         let _ = control::write_json_line(
                             &mut writer,
                             &json!({"id": id, "ok": false, "error": e}),
@@ -320,6 +357,8 @@ fn handle_conn(
                 }) {
                     Ok(v) => v,
                     Err(e) => {
+                        log::warn!("control channel port {port}: viewport.screenshot failed: {e}");
+                        // Best-effort error reply: a closed peer socket is not an error.
                         let _ = control::write_json_line(
                             &mut writer,
                             &json!({"id": id, "ok": false, "error": e}),
@@ -334,6 +373,8 @@ fn handle_conn(
                 }) {
                     Ok(v) => v,
                     Err(e) => {
+                        log::warn!("control channel port {port}: job.status failed: {e}");
+                        // Best-effort error reply: a closed peer socket is not an error.
                         let _ = control::write_json_line(
                             &mut writer,
                             &json!({"id": id, "ok": false, "error": e}),
@@ -348,6 +389,8 @@ fn handle_conn(
                 }) {
                     Ok(v) => v,
                     Err(e) => {
+                        log::warn!("control channel port {port}: command.list failed: {e}");
+                        // Best-effort error reply: a closed peer socket is not an error.
                         let _ = control::write_json_line(
                             &mut writer,
                             &json!({"id": id, "ok": false, "error": e}),
@@ -362,6 +405,8 @@ fn handle_conn(
                     .and_then(Value::as_str)
                     .map(PathBuf::from);
                 let Some(path) = path else {
+                    log::debug!("control channel port {port}: {method} missing params.path");
+                    // Best-effort error reply: a closed peer socket is not an error.
                     let _ = control::write_json_line(
                         &mut writer,
                         &json!({"id": id, "ok": false, "error": "missing params.path"}),
@@ -378,6 +423,8 @@ fn handle_conn(
                 }) {
                     Ok(v) => v,
                     Err(e) => {
+                        log::warn!("control channel port {port}: {method} failed: {e}");
+                        // Best-effort error reply: a closed peer socket is not an error.
                         let _ = control::write_json_line(
                             &mut writer,
                             &json!({"id": id, "ok": false, "error": e}),
@@ -389,6 +436,8 @@ fn handle_conn(
             "assets.gc" => match assets_gc_reply(&req) {
                 Ok(v) => v,
                 Err(e) => {
+                    log::warn!("control channel port {port}: assets.gc failed: {e}");
+                    // Best-effort error reply: a closed peer socket is not an error.
                     let _ = control::write_json_line(
                         &mut writer,
                         &json!({"id": id, "ok": false, "error": e}),
@@ -402,6 +451,10 @@ fn handle_conn(
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 if let Some(cmd) = cmd_id.as_deref().filter(|c| DIALOG_COMMANDS.contains(c)) {
+                    log::debug!(
+                        "control channel port {port}: command.run refused dialog command {cmd}"
+                    );
+                    // Best-effort error reply: a closed peer socket is not an error.
                     let _ = control::write_json_line(
                         &mut writer,
                         &json!({"id": id, "ok": false, "error": dialog_refusal(cmd)}),
@@ -412,10 +465,18 @@ fn handle_conn(
                 match cmd_id {
                     Some(cmd_id) => {
                         match forward_ui_with(requests, repaint, reply_timeout, |reply| {
-                            ControlRequest::RunCommand { id: cmd_id, reply }
+                            ControlRequest::RunCommand {
+                                id: cmd_id.clone(),
+                                reply,
+                            }
                         }) {
                             Ok(v) => v,
                             Err(e) => {
+                                let cmd_id_dbg = log_clip(&cmd_id);
+                                log::warn!(
+                                    "control channel port {port}: command.run id={cmd_id_dbg:?} failed: {e}"
+                                );
+                                // Best-effort error reply: a closed peer socket is not an error.
                                 let _ = control::write_json_line(
                                     &mut writer,
                                     &json!({"id": id, "ok": false, "error": e}),
@@ -425,6 +486,8 @@ fn handle_conn(
                         }
                     }
                     None => {
+                        log::debug!("control channel port {port}: command.run missing params.id");
+                        // Best-effort error reply: a closed peer socket is not an error.
                         let _ = control::write_json_line(
                             &mut writer,
                             &json!({"id": id, "ok": false, "error": "missing params.id (dotted command id)"}),
@@ -434,6 +497,9 @@ fn handle_conn(
                 }
             }
             other => {
+                let other_dbg = log_clip(other);
+                log::warn!("control channel port {port}: unknown method {other_dbg:?}");
+                // Best-effort error reply: a closed peer socket is not an error.
                 let _ = control::write_json_line(
                     &mut writer,
                     &json!({"id": id, "ok": false, "error": format!("unknown_method: {other}")}),
@@ -441,6 +507,7 @@ fn handle_conn(
                 continue;
             }
         };
+        // Best-effort reply write: a closed peer socket is not an error.
         let _ = control::write_json_line(
             &mut writer,
             &json!({"id": id, "ok": true, "result": result}),
@@ -566,11 +633,21 @@ pub struct BridgeServer {
 /// spawned `umber-cli mcp` child can reach it (`UMBER_CONTROL_PORT` +
 /// `UMBER_CONTROL_TOKEN_FILE`, or `UMBER_CONTROL_TOKEN` when the app's
 /// token came from the env and no file was written).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BridgeControl {
     pub port: u16,
     pub token_file: Option<PathBuf>,
     pub token: String,
+}
+
+impl std::fmt::Debug for BridgeControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BridgeControl")
+            .field("port", &self.port)
+            .field("token_file", &self.token_file)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Start the bridge listener on 127.0.0.1:`port` (0 = ephemeral, tests).
@@ -620,6 +697,8 @@ fn bridge_accept_loop(listener: TcpListener, token: String, state: Arc<Mutex<Bri
                 if let Some(permit) = limiter.try_acquire(control::MAX_CONNECTIONS) {
                     let token = token.clone();
                     let state = Arc::clone(&state);
+                    // Best-effort connector spawn: the listener keeps running
+                    // even if the OS refuses a thread for this connection.
                     let _ = std::thread::Builder::new()
                         .name("umber-bridge-conn".into())
                         .spawn(move || {
@@ -684,6 +763,7 @@ fn bridge_cleanup(
     generation: u64,
 ) -> Option<std::process::ExitStatus> {
     let status = child.lock().unwrap().take().and_then(|mut child| {
+        // Best-effort kill before reaping; an already-exited child is fine.
         let _ = child.kill();
         child.wait().ok()
     });
@@ -693,6 +773,7 @@ fn bridge_cleanup(
     }
     guard.child = None;
     if let Some(out) = guard.out.take() {
+        // Best-effort shutdown to wake the peer pump; the socket may be closed.
         let _ = out.shutdown(std::net::Shutdown::Both);
     }
     status
@@ -709,7 +790,9 @@ fn live_bridge_out(state: &mut BridgeState, generation: u64) -> Option<&mut TcpS
 }
 
 fn bridge_conn(stream: TcpStream, token: &str, state: Arc<Mutex<BridgeState>>) {
+    let port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
     let state_control = state.lock().unwrap().control.clone();
+    // Socket option: best-effort, not fatal if the kernel refuses it.
     let _ = stream.set_nodelay(true);
     let mut reader = match stream.try_clone() {
         Ok(s) => BufReader::new(s),
@@ -724,6 +807,8 @@ fn bridge_conn(stream: TcpStream, token: &str, state: Arc<Mutex<BridgeState>>) {
     let mut guard = state.lock().unwrap();
     if guard.out.is_some() {
         drop(guard);
+        log::debug!("bridge port {port}: rejected client: bridge busy");
+        // Best-effort error reply: a closed peer socket is not an error.
         let _ = control::write_json_line(
             &mut writer,
             &json!({"id": Value::Null, "ok": false, "error": "bridge busy: one authed client at a time"}),
@@ -735,6 +820,8 @@ fn bridge_conn(stream: TcpStream, token: &str, state: Arc<Mutex<BridgeState>>) {
             Ok(child) => guard.child = Some(child),
             Err(e) => {
                 drop(guard);
+                log::warn!("bridge port {port}: failed to spawn umber-cli mcp child: {e}");
+                // Best-effort error reply: a closed peer socket is not an error.
                 let _ = control::write_json_line(
                     &mut writer,
                     &json!({"id": Value::Null, "ok": false, "error": format!("bridge child failed to spawn: {e}")}),
@@ -750,6 +837,7 @@ fn bridge_conn(stream: TcpStream, token: &str, state: Arc<Mutex<BridgeState>>) {
         _ => {
             // No pipes: kill + wait now so the child cannot zombie on this
             // early path (the pump thread owns reaping on the normal path).
+            // Both are best-effort: an exited child fails kill harmlessly.
             let _ = child.kill();
             let _ = child.wait();
             drop(guard);
@@ -1223,5 +1311,40 @@ mod tests {
         assert!(!envs
             .iter()
             .any(|(k, _)| *k == std::ffi::OsStr::new("UMBER_CONTROL_PORT")));
+    }
+
+    #[test]
+    fn bridge_control_debug_redacts_token() {
+        let sentinel = "sentinel-control-token-must-not-print";
+        let with_file = BridgeControl {
+            port: 8391,
+            token_file: Some(PathBuf::from("/tmp/umber-app-control-8391.token")),
+            token: sentinel.into(),
+        };
+        let dbg = format!("{with_file:?}");
+        assert!(!dbg.contains(sentinel), "token leaked: {dbg}");
+        assert!(dbg.contains("8391"), "port missing: {dbg}");
+        assert!(
+            dbg.contains("/tmp/umber-app-control-8391.token"),
+            "token_file missing: {dbg}"
+        );
+        assert!(
+            dbg.contains("<redacted>"),
+            "redaction marker missing: {dbg}"
+        );
+
+        // Token from env (no token file): still redacted, port still shown.
+        let no_file = BridgeControl {
+            port: 8392,
+            token_file: None,
+            token: "second-sentinel-must-not-print".into(),
+        };
+        let dbg = format!("{no_file:?}");
+        assert!(!dbg.contains("second-sentinel-must-not-print"));
+        assert!(dbg.contains("8392"), "port missing: {dbg}");
+        assert!(
+            dbg.contains("<redacted>"),
+            "redaction marker missing: {dbg}"
+        );
     }
 }
