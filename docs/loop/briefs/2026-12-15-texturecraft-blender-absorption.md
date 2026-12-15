@@ -189,6 +189,32 @@ D7 ICC export, E1 agent discovery, E4 brush-save rollback, E6 CLI flags.
 Each check produces a short dated note; only what is genuinely missing gets
 an ABSORB kill.
 
+## Wave A execution notes (2026-12-15)
+
+- **W-A1 dispatched** (opencode, deepseek-v4.1-flash-free, lock
+  `razul-control-hardening`): E2+E3 combined into one control-channel
+  hardening kill — brief `docs/loop/briefs/2026-12-15-control-hardening.md`
+  (commit `1a072822`). Grounded anchors: `BridgeControl` derives Debug with
+  `pub token: String` (control.rs:569-575), embedded in `BridgeState`;
+  `BridgeServer` (556) and `BridgeState` (600) carry no Debug derive;
+  control.rs has ~36 `let _ =` sites and ZERO tracing usage today.
+- **W-A2 dispatched** (lock `razul-wave-a2`): B1 brush outline in the 2D UV
+  view — brief `docs/loop/briefs/2026-12-15-uv-brush-outline.md`. Grounded:
+  the 3D viewport already has the proven cursor (`brush_cursor.rs` public
+  API + `viewport.rs:2002-2065` exemplar); `UvView::ui()` already receives
+  `paint`; uv_view.rs tracks hover but draws no ring.
+- **B3 verdict — DEMOTED to design question, not a wave-A kill.** Blender's
+  "property changes create undo steps" assumes paint-mode properties are
+  document-adjacent; Umber's brush settings are app-state presets
+  (`BrushPreset`, preset.rs:307, size at 338) and the journal covers
+  strokes/layer-ops/graph-commits only. Making app settings undoable is a
+  semantics decision (what belongs in the document journal), not a small
+  kill. Parked until a design note resolves it; do not dispatch as-is.
+- **A6 scoped for a later batch:** the GPU-cache analogue is
+  `PipelineCache` (graph_eval.rs:351-368, keyed by entry-point name) plus
+  whatever texture/tile memory is cheaply tracked; the status bar is
+  `status_bar.rs` + `StatusSnapshot` (main.rs:6074). Needs its own brief.
+
 ## Execution notes
 
 - The v0.1 campaign gates are unchanged: this program runs alongside the
