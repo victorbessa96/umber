@@ -88,3 +88,36 @@ unbalanced file cannot compile.
 
 - Runtime dogfood confirmation (picker flow + W-B2's Esc cancel).
 - EXR input, alpha-channel source, full-UDIM extent, layer-mask fill.
+
+## Review round (2026-12-15, subagent seat, SHIP)
+
+Verdict: **SHIP** — no BLOCKER/MAJOR; five MINORs + NITs, every area
+verified against source with file:line evidence (artifact:
+`docs/loop/reviews/2026-12-15-wb3-subagent-review.md`). Clean areas: the
+engine hook, coverage bounds, the undo-push shape vs the stroke drain (no
+divergence, no double-push), failure paths (nothing mutates before
+validating), i18n placement, and test honesty. Disposition:
+
+- F3 (zero-dim panic path): FIXED — early-return empty coverage on any
+  zero dimension + test pins.
+- F5 (doc wording): FIXED — "Rec. 709 luma over the raw sRGB bytes (the
+  stamp path's idiom)".
+- F11 (invert-parity reset on fill): RECORDED — judgment 6: the reset is
+  inherited from `replace_plane` (the ID-mask path documents the same
+  judgment); the undo step fully restores parity from `before`, so there
+  is no data loss. A parity-preserving hook variant is a follow-up.
+- F12 (PNG row order vs plane rows — possible vertical mirror):
+  RECORDED — precedent-consistent with the shipped stamp-image path (same
+  decoder, no un-flip); orientation is exactly what the pending dogfood
+  owes.
+- F9/F10: RECORDED — the house vacuous-pass pattern (no-adapter silent
+  return; the test ran on this machine) and the inherited undo-through-
+  `QuickMaskOp` gap (the stack test never calls undo/redo); the
+  reviewer's suggested parity-pin case folds into the F11 follow-up.
+- F1/F2/F4/F6/F8/F13/F14: no fix required per the reviewer (dead-path
+  message wrinkle, transient-clone cost, unreachable overflow, silent
+  paint-absent guards, pre-existing hint text — disclosed, multi-set
+  coupling — judgment 3's boundary, scorecard wall note — disclosed).
+
+Fix-round battery: fmt, clippy (both crates, -D warnings), app suite;
+paint bytes unchanged.

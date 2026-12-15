@@ -1266,9 +1266,10 @@ fn quick_mask_rows(ui: &mut egui::Ui, paint: &mut PaintState) -> bool {
     fill_requested
 }
 
-/// W-B3: luminance coverage from decoded RGBA8 bytes, nearest-resampled
-/// to the target plane (the mask plane's texel size). v1 source: the sRGB
-/// luminance 0.2126R + 0.7152G + 0.0722B over the 0-255 bytes; the
+/// W-B3: Rec. 709 luma coverage from decoded RGBA8 bytes, nearest-
+/// resampled to the target plane (the mask plane's texel size). v1
+/// source: the luma 0.2126R + 0.7152G + 0.0722B over the raw sRGB bytes
+/// (the same idiom as the stamp path's `stamp_coverage`); the
 /// alpha-channel source is a recorded follow-up.
 pub(crate) fn mask_fill_coverage(
     rgba: &[u8],
@@ -1277,6 +1278,11 @@ pub(crate) fn mask_fill_coverage(
     target_w: u32,
     target_h: u32,
 ) -> Vec<f32> {
+    // Review F3: zero dimensions would underflow the min-clamp and index
+    // an empty slice — reject degenerate targets with an empty coverage.
+    if w == 0 || h == 0 || target_w == 0 || target_h == 0 {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity((target_w * target_h) as usize);
     for ty in 0..target_h {
         for tx in 0..target_w {
@@ -1312,6 +1318,9 @@ mod mask_fill_coverage_tests {
         assert_eq!(up.len(), 16);
         assert!((up[0] - c[0]).abs() < 1e-6 && (up[5] - c[0]).abs() < 1e-6);
         assert!((up[15] - c[3]).abs() < 1e-6);
+        // Review F3: degenerate dimensions reject with empty coverage.
+        assert!(mask_fill_coverage(&[], 0, 0, 2, 2).is_empty());
+        assert!(mask_fill_coverage(&[0u8; 16], 2, 2, 0, 4).is_empty());
     }
 }
 
