@@ -659,6 +659,8 @@ brush =
     .quick-mask-block = Black (block)
     .quick-mask-invert = Invert (I)
     .quick-mask-clear = Clear
+    .quick-mask-fill-image = Fill from image…
+    .quick-mask-fill-images = Images
     .quick-mask-inverted = inverted
     .quick-mask-hint = Red marks blocked texels. Saved with the project, not undoable.
     .quick-mask-hint-more = Red marks blocked texels. The mask is saved with the project (8-bit planes in the paint sidecar) but is not undoable.
@@ -1036,6 +1038,7 @@ hint =
 
 notice =
     .mesh-load-failed = Mesh load failed
+    .mask-fill-failed = Mask fill failed
     .mesh-upload-failed = Mesh upload failed
     .environment-failed = Environment load failed
     .filter-failed = Filter apply failed

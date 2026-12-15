@@ -678,6 +678,8 @@ brush =
     .quick-mask-block = Preto (bloqueia)
     .quick-mask-invert = Inverter (I)
     .quick-mask-clear = Limpar
+    .quick-mask-fill-image = Preencher máscara a partir de imagem…
+    .quick-mask-fill-images = Imagens
     .quick-mask-inverted = invertida
     .quick-mask-hint = O vermelho marca texels bloqueados. Salva com o projeto, sem desfazer.
     .quick-mask-hint-more = O vermelho marca os texels bloqueados. A máscara é salva com o projeto (planos de 8 bits no sidecar de pintura), mas não pode ser desfeita.
@@ -1055,6 +1057,7 @@ hint =
 
 notice =
     .mesh-load-failed = Falha ao carregar a malha
+    .mask-fill-failed = Falha ao preencher a máscara
     .mesh-upload-failed = Falha ao enviar a malha
     .environment-failed = Falha ao carregar o ambiente
     .filter-failed = Falha ao aplicar o filtro

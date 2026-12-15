@@ -5094,6 +5094,32 @@ impl PaintState {
         self.stroke_cancel_latch = false;
     }
 
+    /// W-B3: the mask-fill-from-image engine hook (absorption B9 / TC #373).
+    /// Replaces a tile's quick-mask plane from coverage values through
+    /// `QuickMask::replace_plane` — the bulk-write primitive — and returns
+    /// the set name plus before/after whole-mask snapshots so the shell can
+    /// push ONE undo step through the existing mask-op stack. `None` when
+    /// the plane rejects the values (length mismatch): the live mask is
+    /// untouched. v1 fills the given tile of the ACTIVE set; the full-UDIM
+    /// extent mapping and an alpha-channel coverage source are recorded
+    /// follow-ups. Layer-mask targets keep their stroke path.
+    pub fn fill_quick_mask_tile(
+        &mut self,
+        tile: u16,
+        values: Vec<f32>,
+    ) -> Option<(String, QuickMask, QuickMask)> {
+        let set = self.active_set().to_string();
+        let before = self.masks.get(&set)?.clone();
+        let mut after = before.clone();
+        if !after.replace_plane(tile, values) {
+            return None;
+        }
+        // The same primitive the mask undo path uses: insert + invalidate
+        // the GPU sync so the next gated staging re-uploads.
+        self.restore_quick_mask(&set, after.clone());
+        Some((set, before, after))
+    }
+
     /// Ends a paint stroke's undo capture: drains each touched tile, reads
     /// it back, and records the stroke (its BEFORE snapshot and the AFTER
     /// readback, both full-tile so the merge can fill the union's corners).
@@ -12671,6 +12697,39 @@ mod tests {
         assert!(state.cancel_stroke(), "bounds mismatch still closes");
         assert!(!state.is_stroking());
         assert!(state.paint_capture.is_none(), "the capture is dropped");
+    }
+
+    /// W-B3: the fill hook replaces a tile's plane, bumps the generation,
+    /// returns before/after snapshots for the shell's one-undo-step event,
+    /// and rejects a wrong-length coverage WITHOUT touching the live mask.
+    #[test]
+    fn fill_quick_mask_tile_replaces_the_plane_and_rejects_bad_lengths() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let mut state =
+            PaintState::with_target_size(device, queue, 512).expect("paint state builds");
+        state.set_mesh(&two_tile_strip());
+        let (w, h) = state.quick_mask().dimensions();
+        let gen_before = state.quick_mask().generation();
+        // Wrong length: rejected, mask untouched.
+        assert!(state.fill_quick_mask_tile(1001, vec![0.5; 8]).is_none());
+        assert_eq!(state.quick_mask().generation(), gen_before);
+        // Right length: plane replaced, generation bumped, snapshots sound.
+        let values = vec![0.25f32; (w * h) as usize];
+        let (set, before, after) = state
+            .fill_quick_mask_tile(1001, values)
+            .expect("the fill lands");
+        assert_eq!(set, state.active_set().to_string());
+        assert!(after.generation() > before.generation());
+        assert_eq!(state.quick_mask().generation(), after.generation());
+        // The live plane carries the coverage.
+        assert!((state.quick_mask().sample(1001, w / 2, h / 2) - 0.25).abs() < 1e-6);
+        // The shell's undo primitive puts the before snapshot back (it
+        // takes ownership, so the generation is captured before the move).
+        let gen_before_snap = before.generation();
+        state.restore_quick_mask(&set, before);
+        assert_eq!(state.quick_mask().generation(), gen_before_snap);
     }
 
     /// Design gate 1 (docs/specs/per-channel-tile-pool-design.md): a

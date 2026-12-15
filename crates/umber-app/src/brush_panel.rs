@@ -178,6 +178,10 @@ pub struct BrushPanel {
     pub active: Option<usize>,
     /// True once the active preset was edited since load/save.
     pub dirty: bool,
+    /// W-B3: the mask section's "Fill from image…" request — set by the
+    /// button, drained by the shell (dialog + decode + undo push need app
+    /// services).
+    pub mask_fill_requested: bool,
     /// Directories the library was loaded from (kept so Save-As can
     /// reload the same search path and the new entry appears).
     dirs: Vec<PathBuf>,
@@ -282,6 +286,7 @@ impl BrushPanel {
             library,
             active: None,
             dirty: false,
+            mask_fill_requested: false,
             dirs,
             save_error: None,
             abr_report: Vec::new(),
@@ -319,7 +324,9 @@ impl BrushPanel {
         if let Some(paint) = paint {
             self.load_stamp_for_active(paint);
             channel_rows(ui, paint);
-            quick_mask_rows(ui, paint);
+            if quick_mask_rows(ui, paint) {
+                self.mask_fill_requested = true;
+            }
             cavity_rows(ui, paint);
             stamp_image_rows(ui, &mut self.picked_stamp, paint);
         }
@@ -1246,11 +1253,66 @@ fn tool_selector_row(
 /// mode) and Clear. It edits the paint session's mask in place. The mask
 /// is session state, kept out of the panel, the preset, the project file
 /// and the undo history.
-fn quick_mask_rows(ui: &mut egui::Ui, paint: &mut PaintState) {
+/// Returns whether the "Fill from image…" button was clicked: the shell
+/// (BrushPanel::show) turns that into the request flag, because the
+/// dialog, decode, engine hook and undo push need app services and live
+/// in the shell's drain (the viewport's take_home_action split).
+fn quick_mask_rows(ui: &mut egui::Ui, paint: &mut PaintState) -> bool {
     let title = tr("brush.quick-mask");
+    let mut fill_requested = false;
     ParamGroup::new("brush-quick-mask", title.as_str()).show(ui, |group| {
-        quick_mask_body(group, paint);
+        quick_mask_body(group, paint, &mut fill_requested);
     });
+    fill_requested
+}
+
+/// W-B3: luminance coverage from decoded RGBA8 bytes, nearest-resampled
+/// to the target plane (the mask plane's texel size). v1 source: the sRGB
+/// luminance 0.2126R + 0.7152G + 0.0722B over the 0-255 bytes; the
+/// alpha-channel source is a recorded follow-up.
+pub(crate) fn mask_fill_coverage(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    target_w: u32,
+    target_h: u32,
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity((target_w * target_h) as usize);
+    for ty in 0..target_h {
+        for tx in 0..target_w {
+            let sx = ((tx as u64 * w as u64) / target_w as u64).min(w as u64 - 1) as u32;
+            let sy = ((ty as u64 * h as u64) / target_h as u64).min(h as u64 - 1) as u32;
+            let i = (sy as usize * w as usize + sx as usize) * 4;
+            let lum =
+                0.2126 * rgba[i] as f32 + 0.7152 * rgba[i + 1] as f32 + 0.0722 * rgba[i + 2] as f32;
+            out.push((lum / 255.0).clamp(0.0, 1.0));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod mask_fill_coverage_tests {
+    use super::mask_fill_coverage;
+
+    #[test]
+    fn coverage_is_luminance_and_nearest_resamples() {
+        // 2x2: red, green, blue, white (sRGB bytes).
+        let rgba = [
+            255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let c = mask_fill_coverage(&rgba, 2, 2, 2, 2);
+        assert_eq!(c.len(), 4);
+        assert!((c[0] - 0.2126).abs() < 1e-4, "red luminance {}", c[0]);
+        assert!((c[1] - 0.7152).abs() < 1e-4, "green {}", c[1]);
+        assert!((c[2] - 0.0722).abs() < 1e-4, "blue {}", c[2]);
+        assert!((c[3] - 1.0).abs() < 1e-4, "white {}", c[3]);
+        // Upscale 2x2 -> 4x4: nearest sampling repeats each source texel.
+        let up = mask_fill_coverage(&rgba, 2, 2, 4, 4);
+        assert_eq!(up.len(), 16);
+        assert!((up[0] - c[0]).abs() < 1e-6 && (up[5] - c[0]).abs() < 1e-6);
+        assert!((up[15] - c[3]).abs() < 1e-6);
+    }
 }
 
 /// The Cavity Mask section (Blender's texture-paint Cavity Mask panel,
@@ -1615,7 +1677,11 @@ fn stroke_method_rows(ui: &mut egui::Ui, method: &mut umber_brush::StrokeMethod)
 
 /// The quick-mask body: the group-level widgets (kept verbatim, only the
 /// `ui` they draw on changed).
-fn quick_mask_body(group: &mut ParamGroupUi<'_>, paint: &mut PaintState) {
+fn quick_mask_body(
+    group: &mut ParamGroupUi<'_>,
+    paint: &mut PaintState,
+    fill_requested: &mut bool,
+) {
     let ui: &mut egui::Ui = &mut *group.ui;
     let mask = paint.quick_mask();
     let (mut editing, mut active) = (mask.is_editing(), mask.is_active());
@@ -1647,6 +1713,9 @@ fn quick_mask_body(group: &mut ParamGroupUi<'_>, paint: &mut PaintState) {
         }
         if ui.button(tr("brush.quick-mask-clear")).clicked() {
             paint.clear_mask();
+        }
+        if ui.button(tr("brush.quick-mask-fill-image")).clicked() {
+            *fill_requested = true;
         }
         if inverted {
             ui.weak(tr("brush.quick-mask-inverted"));

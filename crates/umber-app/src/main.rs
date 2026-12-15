@@ -3121,6 +3121,66 @@ impl UmberApp {
             .post_sticky(umber_gui::NoticeLevel::Error, text);
     }
 
+    /// W-B3: fill the active tile's quick-mask plane from a user-picked
+    /// image (absorption B9 / TC #373). Decode failure leaves the mask
+    /// untouched and reports via the notify_error precedent; success pushes
+    /// ONE undo step through the existing mask-op stack — the same shape
+    /// the stroke-event drain at the top of ui() uses.
+    fn mask_fill_from_image(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(tr("brush.quick-mask-fill-images"), &["png"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Ok((w, h, rgba)) = umber_export::png::read_png_rgba8(&path) else {
+            self.notify_error(
+                "notice.mask-fill-failed",
+                &format!("could not decode {}", path.display()),
+            );
+            return;
+        };
+        let Some(paint_ref) = self.state.paint.as_ref() else {
+            return;
+        };
+        let tile = paint_ref.active_tile();
+        let (tw, th) = paint_ref.quick_mask().dimensions();
+        let values = brush_panel::mask_fill_coverage(&rgba, w, h, tw, th);
+        let Some(paint) = self.state.paint.as_mut() else {
+            return;
+        };
+        let Some((set, before, after)) = paint.fill_quick_mask_tile(tile, values) else {
+            self.notify_error(
+                "notice.mask-fill-failed",
+                "the mask plane rejected the coverage",
+            );
+            return;
+        };
+        // ONE undo step: the history row + the mask-op push, mirroring the
+        // stroke-event drain verbatim (the mask is already mutated; the op
+        // only restores bytes on undo/redo).
+        self.state
+            .doc
+            .session_history
+            .record_context(history_panel::HistoryKind::QuickMask);
+        let op_id = self
+            .state
+            .doc
+            .session_history
+            .entries()
+            .last()
+            .map_or(0, |e| e.op_id);
+        self.state.mask_undos.push(
+            op_id,
+            quick_mask_undo::QuickMaskOp::from_event(crate::paint_state::MaskUndoEvent {
+                set,
+                before,
+                after,
+                id_select: false,
+            }),
+        );
+    }
+
     /// The registry's view of the shell this frame (`actions::availability`).
     ///
     /// g7-keyboard-only: Esc closes every app-owned overlay — the
@@ -5240,6 +5300,13 @@ impl eframe::App for UmberApp {
             if let Some(paint) = self.state.paint.as_mut() {
                 paint.clear_stroke_cancel();
             }
+        }
+        // W-B3: the mask section's "Fill from image…" request — dialog,
+        // decode, engine hook and undo push need shell services, so they
+        // live here (the viewport's take_home_action split).
+        if self.brush_panel.mask_fill_requested {
+            self.brush_panel.mask_fill_requested = false;
+            self.mask_fill_from_image();
         }
         // A vector drag must finish on primary release even if the UV tab was
         // hidden before its handle could emit `drag_stopped` (K3). The editor's
