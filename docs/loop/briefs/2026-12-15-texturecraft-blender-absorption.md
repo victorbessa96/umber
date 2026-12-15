@@ -214,6 +214,19 @@ an ABSORB kill.
   `PipelineCache` (graph_eval.rs:351-368, keyed by entry-point name) plus
   whatever texture/tile memory is cheaply tracked; the status bar is
   `status_bar.rs` + `StatusSnapshot` (main.rs:6074). Needs its own brief.
+  SUPERSEDED: A6 executed as W-A3 the same day (resident plane bytes chosen
+  over the pipeline-cache count by design ruling; the count stays deferred
+  in the status_bar module docs).
+- **Wave A LANDED 2026-12-15** (battery green at final state; all three
+  review seats SHIP): W-A1 `e4c93564`, W-A2 `36a4c631`, W-A3 `cd5cb2bc`.
+  Review lanes: flint-v1.1-free (W-A2, different-family MET); combined
+  deepseek seat (W-A1+W-A3, same-family by NIM-lane 503 saturation,
+  compensated by the source-verified evidence rule). Dragon fix round
+  applied pre-landing: E0382 clone, clone_on_copy, log_clip cap, gating-
+  keying assertion, stale comment, report anchor note. Owed follow-ups:
+  Pick/IdMask main.rs wiring (W-A2), pt-BR native-speaker verdict (W-A3
+  key), stale comments at main.rs:1176 + paint_state.rs:405 (W-A3
+  disclosure). Next: parity-check batch, then Wave B (import hardening).
 
 ## Execution notes
 
