@@ -120,3 +120,35 @@ No behavior changed in this batch: it is evidence only. The ABSORB list feeds
 Wave B+ dispatches; each candidate becomes its own brief with the usual lock/
 review/battery rigor (behavior-changing work keeps full ceremony per the
 lighter-process directive's own carve-out).
+
+## Sub-batch answers (2026-12-15, same day, run in parallel with the W-B2 claw)
+
+- **D7 CLOSED**: the bundled profile is a pinned inline constant
+  (`SRGB_ICC_PROFILE`, icc.rs:15, 2576 bytes, `acsp` at bytes 36-40 asserted
+  by the test at :237-238, sourced from the system color-sync sRGB profile).
+  The one remaining gap: the ICC version header (bytes 8-11) is not
+  asserted — a one-line test extension closes the "v2" claim.
+  ALREADY-HAVE confirmed.
+- **B5 REFINED**: the pick gesture is CPU-sampled at the pointer while held,
+  with per-tile readback caching and symmetry-aware mirrored-row sampling
+  (uv_view.rs:81-89, :598, :620). Drag-accumulate blending (Blender
+  7178bae1d1) is still missing → ABSORB-candidate (small); corner-domain
+  attribute-accurate sampling folds into the same candidate as a minor
+  accuracy question.
+- **C2 REFINED**: post-bake results feed the viewport preview
+  (bakes_panel.rs:188, MeshMapKind), bake state is tracked (`is_baking()`
+  :2485), failures report instead of sticking "still baking" forever (:1266),
+  auto-rebake exists (:2418). A mid-bake live/progressive preview is absent
+  → small ABSORB-candidate, or N-A if headless batch-bake semantics are the
+  intended design (Bessa's call, same shape as B6).
+- **E4 N-A-LEAN**: no production brush-save path exists — the library is
+  load-side (`load_from_dirs`; broken files land in `errors`, shelf survives,
+  test-proven) and `write_preset` (preset_library.rs:297) is a test helper.
+  TC #1013 has nothing to fix on the current surface; revisit if a
+  user-brush save feature ever lands.
+- **A4 DEFERRED**: the tile-restore trace runs through `app.open_project`
+  (commands.rs:32) into main.rs, which sits inside W-B2's active lock wall;
+  the read-only trace re-runs after W-B2 lands. The loader-eagerness
+  question stands.
+- **C5 UNCHANGED**: DEFERRED-RUNTIME (16-bit normals + curvature-at-size
+  goldens).
