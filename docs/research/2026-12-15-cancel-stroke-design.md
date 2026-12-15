@@ -114,6 +114,31 @@ stroking is unchanged.
 - Retouch no-op documented in code and in the kill report.
 - Battery green at final state; scorecard updated.
 
+## Implementation delta (2026-12-15, landed with W-B2)
+
+Three deviations from the original spec text, recorded per the brief's
+"design note wins, differences go in the report" rule:
+
+1. `cancel_stroke()` returns `bool` (not void): the retouch no-op ruling
+   requires the shell to know whether a stroke was actually cancelled
+   (latch on `true`, stand down on `false`).
+2. The cancel latch lives in the ENGINE (`PaintState::stroke_cancel_latch`,
+   set by `cancel_stroke`, cleared by `clear_stroke_cancel` on primary
+   release), not as per-view app fields: the live `begin` entries
+   (`begin_stroke`, `begin_screen_point_pressured`) refuse while latched,
+   so both views inherit the release-latch with zero view-side wiring.
+   Programmatic replay (`begin_stroke_styled`) is deliberately not gated.
+3. The keyboard-journey test was NOT added: `keyboard_journeys.rs` is
+   keyboard-only by its documented design ("the pointer is never used"),
+   so a drag+Esc journey does not fit that harness. The engine seams
+   (a)-(e) carry the semantics (all four landed and pass); the Esc
+   binding + precedence guards in `main.rs` are compile- and suite-
+   verified. A pointer-drag journey harness is an owed follow-up.
+
+Also: the app-side clear runs once per frame at the top of `ui()` on
+`!primary_down` (covers both views' release paths and the release-
+outside-the-square edge).
+
 ## Anchors (verified 2026-12-15 against paint_state.rs @ 23fbd350)
 
 - `PaintTileCapture` / `PaintStrokeCapture`: :943-964.

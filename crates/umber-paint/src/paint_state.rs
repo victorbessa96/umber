@@ -1391,6 +1391,12 @@ pub struct PaintState {
     /// The live paint stroke's undo capture (`Some` between
     /// `begin_stroke` and `end_stroke` while the paint tool is active).
     paint_capture: Option<PaintStrokeCapture>,
+    /// W-B2: set when a stroke was cancelled mid-drag; the live `begin`
+    /// entries refuse to start a new stroke until the shell clears it on
+    /// primary release (a held button must not re-stroke). Programmatic
+    /// replay routes through `begin_stroke_styled` and is deliberately
+    /// not gated — a new intentional action wins.
+    stroke_cancel_latch: bool,
     /// The alt-click clone source (UV). Kept across strokes: fixed mode
     /// re-resolves the offset against every stroke's start (each stroke
     /// samples this same point); follow mode resolves it once, on the
@@ -1695,6 +1701,7 @@ impl PaintState {
             tool: BrushTool::Paint,
             retouch: None,
             paint_capture: None,
+            stroke_cancel_latch: false,
             clone_source: None,
             clone_source_fresh: false,
             resolved_clone_offset: None,
@@ -2188,6 +2195,11 @@ impl PaintState {
 
     /// Begin a stroke at `uv` (0..1 UV space).
     pub fn begin_stroke(&mut self, uv: Pos2) {
+        // W-B2: a cancelled stroke's held primary must release before a
+        // new live stroke begins (the shell clears the latch on release).
+        if self.stroke_cancel_latch {
+            return;
+        }
         self.begin_stroke_styled(uv, 1.0, 1.0);
     }
 
@@ -2500,6 +2512,11 @@ impl PaintState {
     }
 
     pub fn begin_screen_point_pressured(&mut self, hit: Option<Pos2>, pressure: f32) {
+        // W-B2: the 3D live entry honours the cancel latch exactly like
+        // begin_stroke (a miss simply keeps missing until release).
+        if self.stroke_cancel_latch {
+            return;
+        }
         if let Some(uv) = hit {
             self.begin_stroke_styled(uv, pressure, self.brush_size);
         }
@@ -4960,6 +4977,110 @@ impl PaintState {
                 }
             }
         }
+    }
+
+    /// Cancels the active stroke (W-B2; design:
+    /// `docs/research/2026-12-15-cancel-stroke-design.md`, contract:
+    /// `docs/loop/briefs/2026-12-15-cancel-stroke.md`): restores captured
+    /// tiles' pre-stroke bytes inside their dirty unions through the
+    /// plane-write path — never the journal — drops the conditioner's
+    /// staged batches and the undo capture WITHOUT recording anything, and
+    /// closes the stroke. A cancelled stroke is not undoable: it never
+    /// happened.
+    ///
+    /// Returns whether a stroke was cancelled. `false` when nothing was
+    /// stroking (a no-op) or when a RETOUCH stroke is live: the retouch
+    /// path uploads bytes event by event and has no before-capture, so v1
+    /// cancel is a documented no-op there — the stroke runs to release and
+    /// the shell must not latch on `false`.
+    ///
+    /// Mask-mode strokes restore the begin-time snapshot through
+    /// [`Self::restore_quick_mask`] and push NO `MaskUndoEvent` (the
+    /// quick-mask undo kill's mechanism, minus the event); layer-mask
+    /// strokes ride the paint capture like any other. The
+    /// owner-deleted-mid-stroke boundary ([m7]) is tolerated: a vanished
+    /// plane skips loudly here and the per-frame census owns retirement —
+    /// cancel never double-retires.
+    ///
+    /// On success the cancel latch opens: [`Self::begin_stroke`] and
+    /// [`Self::begin_screen_point_pressured`] refuse to start a new live
+    /// stroke until [`Self::clear_stroke_cancel`] (the shell clears it on
+    /// primary release), so a held button cannot re-stroke. Programmatic
+    /// replay routes through [`Self::begin_stroke_styled`] and is
+    /// deliberately not gated.
+    pub fn cancel_stroke(&mut self) -> bool {
+        if !self.stroking {
+            return false;
+        }
+        if self.retouch.is_some() {
+            // v1 no-op by ruling (design note): retouch strokes keep
+            // running to release; nothing is recorded or dropped.
+            return false;
+        }
+        // Mask-mode / quick-mask stroke: restore the snapshot, push no
+        // event. (Taken either way so a stale snapshot never survives.)
+        if let Some((set, before)) = self.mask_stroke_before.take() {
+            if self.stroke_mask_edit {
+                self.restore_quick_mask(&set, before);
+            }
+        }
+        // Paint-tool and layer-mask strokes: restore each captured tile's
+        // BEFORE bytes inside its dirty union through the plane-write
+        // queue — the undo path's primitive, never the journal.
+        if let Some(capture) = self.paint_capture.take() {
+            let owner = self.stroke_owner;
+            let channel = self.stroke_channel.clone();
+            for ((key_owner, tile), entry) in capture.tiles {
+                if key_owner != owner {
+                    log::warn!("cancel: owner mismatch on tile {tile}, skipping restore");
+                    continue;
+                }
+                let Some(rect) = entry.dirty else {
+                    // Snapshotted, nothing staged: nothing to restore.
+                    continue;
+                };
+                // Bounds + readability follow record_paint_capture's
+                // precedents exactly (skip loudly, never panic).
+                let Some(image) = self.read_plane(owner, tile, &channel) else {
+                    log::warn!("cancel: plane unreadable for tile {tile}, skipping restore");
+                    continue;
+                };
+                if rect.x1 > image.width
+                    || rect.y1 > image.height
+                    || entry.before.width != image.width
+                    || entry.before.height != image.height
+                {
+                    log::warn!("cancel: tile {tile} rect/bounds mismatch, skipping restore");
+                    continue;
+                }
+                self.retouch_writes.writes.push((
+                    owner,
+                    tile,
+                    channel.clone(),
+                    rect,
+                    entry.before.region(rect),
+                ));
+            }
+            self.flush_retouch_writes();
+        }
+        // Drop staged-but-unflushed dabs FIRST (a batch that had not
+        // landed must not surface after the restore), then the in-flight
+        // trackers, then the state machine. The stroke_* snapshots are
+        // overwritten by the next begin (end_stroke leaves them too).
+        self.conditioner.reset();
+        self.retouch = None;
+        self.paint_capture = None;
+        self.mask_stroke_before = None;
+        self.stroke_frame = None;
+        self.stroking = false;
+        self.stroke_cancel_latch = true;
+        true
+    }
+
+    /// W-B2: clears the cancel latch — the shell calls this on primary
+    /// release. A no-op when the latch is already clear.
+    pub fn clear_stroke_cancel(&mut self) {
+        self.stroke_cancel_latch = false;
     }
 
     /// Ends a paint stroke's undo capture: drains each touched tile, reads
@@ -12362,6 +12483,132 @@ mod tests {
         state.end_stroke();
         assert_eq!(state.tile_count(), 2, "1001 already existed");
         assert_eq!(state.active_tile(), 1001);
+    }
+
+    /// W-B2 seam (a): a cancelled stroke rolls the plane back to the
+    /// committed content exactly, touches neither journal, and closes the
+    /// stroke. The committed first stroke proves the rollback target is
+    /// real painted content, not a trivially-equal empty plane.
+    #[test]
+    fn cancel_stroke_restores_committed_content_and_records_nothing() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let mut state =
+            PaintState::with_target_size(device, queue, 512).expect("paint state builds");
+        state.set_mesh(&two_tile_strip());
+        // Stroke 1: commit real content through the normal path.
+        state.begin_stroke(emath::pos2(0.3, 0.5));
+        state.extend_stroke(emath::pos2(0.4, 0.52));
+        state.extend_stroke(emath::pos2(0.5, 0.54));
+        state.end_stroke();
+        state.process_pending().expect("upload lands");
+        let committed = state.read_tile(1001).expect("tile reads");
+        assert_eq!(state.stroke_len(), 1, "the committed stroke is journaled");
+        // Stroke 2: a different path, cancelled mid-drag.
+        state.begin_stroke(emath::pos2(0.7, 0.2));
+        state.extend_stroke(emath::pos2(0.72, 0.25));
+        state.extend_stroke(emath::pos2(0.74, 0.3));
+        assert!(state.is_stroking());
+        assert!(state.cancel_stroke(), "a paint stroke cancels");
+        assert!(!state.is_stroking());
+        state.process_pending().expect("uploads settle");
+        let after = state.read_tile(1001).expect("tile reads");
+        assert_eq!(after, committed, "pre-cancel bytes restored exactly");
+        assert_eq!(state.stroke_len(), 1, "a cancelled stroke records nothing");
+    }
+
+    /// W-B2 seams (b)+(e): cancel with no live stroke is a documented
+    /// no-op; a fresh stroke cancels; a double cancel is a no-op; the
+    /// journal stays untouched throughout.
+    #[test]
+    fn cancel_stroke_without_a_live_stroke_is_a_noop() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let mut state =
+            PaintState::with_target_size(device, queue, 512).expect("paint state builds");
+        state.set_mesh(&two_tile_strip());
+        assert!(!state.cancel_stroke(), "nothing stroking: no cancel");
+        state.begin_stroke(emath::pos2(0.5, 0.5));
+        assert!(state.cancel_stroke(), "a fresh stroke cancels");
+        assert!(!state.is_stroking());
+        assert!(!state.cancel_stroke(), "double cancel is a no-op");
+        assert_eq!(state.stroke_len(), 0, "nothing was ever recorded");
+        // The latch holds the re-stroke until the shell clears it.
+        state.begin_stroke(emath::pos2(0.4, 0.4));
+        assert!(!state.is_stroking(), "the cancel latch refuses re-stroke");
+        state.clear_stroke_cancel();
+        state.begin_stroke(emath::pos2(0.4, 0.4));
+        assert!(state.is_stroking(), "release re-arms the stroke");
+        state.cancel_stroke();
+    }
+
+    /// W-B2 seam (c): a quick-mask stroke cancels by restoring the
+    /// begin-time snapshot through `restore_quick_mask` — generation back
+    /// to its pre-stroke value and NO `MaskUndoEvent` queued (the
+    /// quick-mask undo kill's mechanism, minus the event).
+    #[test]
+    fn cancel_stroke_restores_a_quick_mask_stroke_without_an_event() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let mut state =
+            PaintState::with_target_size(device, queue, 512).expect("paint state builds");
+        state.set_mesh(&two_tile_strip());
+        state.active_mask_mut().set_editing(true);
+        let gen_before = state.quick_mask().generation();
+        state.begin_stroke(emath::pos2(0.4, 0.5));
+        state.extend_stroke(emath::pos2(0.5, 0.55));
+        state.extend_stroke(emath::pos2(0.6, 0.6));
+        assert!(state.is_stroking());
+        assert!(state.cancel_stroke(), "a mask-mode stroke cancels");
+        assert!(!state.is_stroking());
+        assert_eq!(
+            state.quick_mask().generation(),
+            gen_before,
+            "the mask is byte-back to its pre-stroke state"
+        );
+        assert!(
+            state.pending_mask_events.is_empty(),
+            "a cancelled mask stroke queues no undo event"
+        );
+    }
+
+    /// W-B2 seam (d): a capture whose plane is gone (the owner-deleted-
+    /// mid-stroke shape, [m7]) skips loudly instead of panicking; the
+    /// stroke still closes and the capture is dropped. Forged through the
+    /// private fields the in-module test surface already reaches.
+    #[test]
+    fn cancel_stroke_tolerates_a_vanished_plane_loudly() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let mut state =
+            PaintState::with_target_size(device, queue, 512).expect("paint state builds");
+        state.set_mesh(&two_tile_strip());
+        // Forge: a live stroke whose capture names a layer owner with no
+        // plane (the owner-deleted-mid-stroke shape).
+        state.stroking = true;
+        state.stroke_owner = PlaneOwner::Layer(4242);
+        state.stroke_channel = BASE_COLOR_CHANNEL.to_string();
+        let mut tiles = BTreeMap::new();
+        tiles.insert(
+            (PlaneOwner::Layer(4242), 1001u16),
+            PaintTileCapture {
+                before: RgbaBuffer::transparent(512, 512),
+                dirty: Some(DirtyRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: 64,
+                    y1: 64,
+                }),
+            },
+        );
+        state.paint_capture = Some(PaintStrokeCapture { tiles });
+        assert!(state.cancel_stroke(), "the stroke still closes");
+        assert!(!state.is_stroking());
+        assert!(state.paint_capture.is_none(), "the capture is dropped");
     }
 
     /// Design gate 1 (docs/specs/per-channel-tile-pool-design.md): a

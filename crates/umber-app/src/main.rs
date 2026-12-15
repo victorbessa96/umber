@@ -5222,6 +5222,25 @@ impl eframe::App for UmberApp {
         // poll's pattern. Inspect reads app state; screenshot sends
         // ViewportCommand::Screenshot and stashes the reply sender.
         let screenshot_armed_this_pass = self.drain_control(ui.ctx());
+        // W-B2: Esc cancels a live stroke (paint or quick-mask; retouch is
+        // the documented no-op — cancel_stroke returns false). The engine's
+        // cancel latch keeps a held primary from re-stroking until release;
+        // the release clear below runs before any panel sees input. The
+        // app-level Esc handlers stand down for this frame when a stroke
+        // ate it (the design note's precedence ruling).
+        let mut stroke_ate_esc = false;
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if let Some(paint) = self.state.paint.as_mut() {
+                if paint.is_stroking() {
+                    stroke_ate_esc = paint.cancel_stroke();
+                }
+            }
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            if let Some(paint) = self.state.paint.as_mut() {
+                paint.clear_stroke_cancel();
+            }
+        }
         // A vector drag must finish on primary release even if the UV tab was
         // hidden before its handle could emit `drag_stopped` (K3). The editor's
         // document-baseline check still wins if another command edited the path.
@@ -6394,7 +6413,10 @@ impl eframe::App for UmberApp {
             })
             .inner;
         // U7: the rail clicks and Escape, applied after the dock.
-        if flyout_panel.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if flyout_panel.is_some()
+            && !stroke_ate_esc
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
             self.rails.flyout = None;
         }
         for (side, outcome) in rail_clicks {
@@ -6594,7 +6616,7 @@ impl eframe::App for UmberApp {
             if let Some(name) = area.inner {
                 self.brush_panel.select_preset_by_name(&name);
                 self.brush_popup = None;
-            } else if escape || clicked_out {
+            } else if (escape && !stroke_ate_esc) || clicked_out {
                 self.brush_popup = None;
             }
         }
