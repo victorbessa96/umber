@@ -6075,6 +6075,7 @@ impl eframe::App for UmberApp {
             cursor_uv: hover_before
                 .map(|uv| status_bar::absolute_uv(tile.unwrap_or(umber_mesh::FIRST_TILE), uv)),
             tile,
+            paint_bytes: self.state.paint.as_ref().map(|p| p.plane_bytes()),
             frame_dt: ui.input(|i| i.stable_dt),
             pen: pen_source,
             hints: if self.prefs.key_hints {

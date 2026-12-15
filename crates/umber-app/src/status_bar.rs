@@ -1,6 +1,6 @@
 //! The bottom status bar (GUI roadmap Phase 0b,
 //! docs/specs/gui-audit-and-roadmap.md Part 3): cursor UV | UDIM tile |
-//! pen source | fps.
+//! pen source | paint memory | fps.
 //!
 //! The format functions are pure (no `tr()`, no egui) and pinned by the
 //! tests below. [`show`] only lays them out next to localized labels.
@@ -37,6 +37,17 @@
 //!   `umber-gpu`, and this crate never names wgpu types. Summing our own
 //!   texture sizes would be a lower bound passed off as a reading. It
 //!   stays off the bar until `umber-gpu` can report a real number.
+//! - **Paint memory is the resident plane bytes, not VRAM.** The readout
+//!   quotes `PaintState::plane_bytes` — §1.3's accounting (`w·h·4` per
+//!   materialized plane and cache texture, plus the 8-bit quick-mask
+//!   copies), the same figure the plane-budget refusal quotes. It is the
+//!   engine's own resident cost, not a GPU reading (see the bullet above),
+//!   and it exists only while a paint session does: the bar shows nothing
+//!   before one, and the group goes away with it.
+//! - **The pipeline-cache entry count stays off the bar (deferred).**
+//!   `graph_eval::PipelineCache` would need plumbing up through the
+//!   evaluator for a number with less user value than the resident bytes;
+//!   the `retired_bytes` / hard-cap display is the nearer follow-up.
 
 use egui::{RichText, Ui};
 use umber_gui::theme;
@@ -66,16 +77,20 @@ pub struct StatusSnapshot {
     /// Show the frame-rate readout (Preferences ▸ Interface, off by
     /// default).
     pub show_fps: bool,
+    /// Resident paint-plane bytes (`PaintState::plane_bytes`), `None`
+    /// with no paint session.
+    pub paint_bytes: Option<u64>,
 }
 
 /// Which readout groups the bar draws (U2-5): the UV / tile pair only
 /// once a paint session exists (before that they read "-" and say
-/// nothing), the pen only once a pen has reported, the frame rate only
-/// when asked for.
+/// nothing), the pen only once a pen has reported, the paint memory only
+/// while a session exists, the frame rate only when asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Readouts {
     pub uv_tile: bool,
     pub pen: bool,
+    pub paint_memory: bool,
     pub fps: bool,
 }
 
@@ -85,6 +100,10 @@ impl StatusSnapshot {
         Readouts {
             uv_tile: self.tile.is_some(),
             pen: self.pen.is_some(),
+            // Keyed off the byte count itself (not `tile`): the group is
+            // shown exactly when a session reported a figure, so a bar can
+            // never print "—" MiB.
+            paint_memory: self.paint_bytes.is_some(),
             fps: self.show_fps,
         }
     }
@@ -226,6 +245,16 @@ pub fn format_fps(dt: f32) -> String {
     fps_from_dt(dt).map_or_else(|| NO_VALUE.to_owned(), |fps| format!("{fps:.0}"))
 }
 
+/// Resident paint-plane memory in MiB with one decimal (`64.0 MiB`). One
+/// decimal resolves the smallest preset plane (a 512² RGBA plane is
+/// exactly 1.0 MiB) and keeps the bar from jittering on every few
+/// kilobytes; the value is binary MiB (2²⁰ bytes), the unit the budget
+/// accounting uses.
+pub fn format_paint_bytes(bytes: u64) -> String {
+    let mib = bytes as f64 / (1024.0 * 1024.0);
+    format!("{mib:.1} MiB")
+}
+
 /// Draws the bar into `ui`.
 pub fn show(ui: &mut Ui, status: &StatusSnapshot) {
     // F6: Umber style at compact density, but at the context's text scale;
@@ -279,6 +308,17 @@ pub fn show(ui: &mut Ui, status: &StatusSnapshot) {
             ui.label(label(tr("status.pen")));
             ui.label(value(format_pen(status.pen)));
         }
+        if readouts.paint_memory {
+            // The gate above only opens when `paint_bytes` is `Some`; the
+            // `NO_VALUE` arm keeps the call site total anyway, like
+            // `format_tile`.
+            ui.separator();
+            ui.label(label(tr("status.paint-memory")));
+            let bytes = status
+                .paint_bytes
+                .map_or_else(|| NO_VALUE.to_owned(), format_paint_bytes);
+            ui.label(value(bytes));
+        }
         if readouts.fps {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(label(tr("status.fps")));
@@ -299,6 +339,7 @@ mod tests {
             tile: None,
             pen: None,
             frame_dt: 0.016,
+            paint_bytes: None,
             hints: HintContext::NoMesh,
             nav: crate::navigation::NavPreset::Painter,
             show_fps: false,
@@ -308,13 +349,22 @@ mod tests {
             Readouts {
                 uv_tile: false,
                 pen: false,
+                paint_memory: false,
                 fps: false
             }
         );
         s.tile = Some(1001);
+        s.paint_bytes = Some(0);
         s.show_fps = true;
         let r = s.readouts();
-        assert!(r.uv_tile && r.fps && !r.pen);
+        assert!(r.uv_tile && r.paint_memory && r.fps && !r.pen);
+        // Review W-A3 gap: the gate keys off paint_bytes, NOT tile. Pin it
+        // with tile absent while a zero-byte session reported a figure.
+        let mut keyed = s;
+        keyed.tile = None;
+        keyed.paint_bytes = Some(0);
+        let rk = keyed.readouts();
+        assert!(rk.paint_memory && !rk.uv_tile);
     }
 
     #[test]
@@ -384,6 +434,23 @@ mod tests {
         assert_eq!(fps_from_dt(-0.016), None);
         assert_eq!(fps_from_dt(f32::NAN), None);
         assert_eq!(fps_from_dt(f32::INFINITY), None);
+    }
+
+    #[test]
+    fn paint_bytes_format_as_binary_mib_with_one_decimal() {
+        const MIB: u64 = 1024 * 1024;
+        // A fresh session holds nothing; the group still shows a figure.
+        assert_eq!(format_paint_bytes(0), "0.0 MiB");
+        // Exactly 64 MiB: the default 4096² RGBA plane.
+        assert_eq!(format_paint_bytes(64 * MIB), "64.0 MiB");
+        // The smallest preset plane (512² RGBA) is exactly 1.0 MiB.
+        assert_eq!(format_paint_bytes(MIB), "1.0 MiB");
+        assert_eq!(format_paint_bytes(MIB + MIB / 2), "1.5 MiB");
+        // Rounds to one decimal instead of truncating: 1.5 MiB + 100 KiB
+        // is 1.59765625 MiB.
+        assert_eq!(format_paint_bytes(MIB + MIB / 2 + 100 * 1024), "1.6 MiB");
+        // And does not carry up early: 2 MiB + 41 KiB is 2.0400 MiB.
+        assert_eq!(format_paint_bytes(2 * MIB + 41 * 1024), "2.0 MiB");
     }
 
     #[test]

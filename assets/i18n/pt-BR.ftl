@@ -103,6 +103,7 @@ status =
     .uv = UV
     .tile = Tile
     .pen = Caneta
+    .paint-memory = Memória de pintura
     .fps = fps
 
 ## Configurações

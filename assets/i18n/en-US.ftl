@@ -99,6 +99,7 @@ status =
     .uv = UV
     .tile = Tile
     .pen = Pen
+    .paint-memory = Paint memory
     .fps = fps
 
 ## Settings
