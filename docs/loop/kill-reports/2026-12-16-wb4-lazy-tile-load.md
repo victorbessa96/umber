@@ -392,10 +392,10 @@ Bounded review of the exact uncommitted diff against the brief:
 
 ## Lock / commit state
 
-`scripts/kill-locks.sh list` → `wb4-lazy-tile-load` HELD (4 files; untouched
-by the consumption pass). All work still UNCOMMITTED (tree dirty: the two
-engine files + this report). Consumption done: battery green (two recorded
-findings, neither a W-B4 code defect), five in-wall fixes applied, review
-disposition SHIP. Remaining for the landing: dcommit under the lock (the
-two engine files + this report + README.md's scorecard spans), queue row,
-safe-push, lock release — the landing session's moves, not this pass's.
+`scripts/kill-locks.sh list` → `wb4-lazy-tile-load` was HELD (4 files) at
+consumption; RELEASED 2026-12-17 at landing (registry empty after). The
+landing commit `a6f3342f` carries the two engine files + this report +
+README.md's scorecard spans (the owed finding-1 rewrite, applied via
+`scripts/scorecard.py`); queue row 660 follows as the landing-docs commit.
+safe-push gated umber-app/cli/paint and pushed; origin read back
+`a6f3342f8962073a85f93782e5f8092913ea6696` = refs/heads/master.
