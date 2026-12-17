@@ -376,16 +376,29 @@ pub struct PaintTileSkip {
 /// What `load_paint_tiles_reported` restored and what it refused.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PaintLoadReport {
-    /// Tiles uploaded byte-identically.
+    /// Tiles uploaded byte-identically. W-B4: counts the EAGER Base
+    /// restores only — layer planes register pending instead (see
+    /// `pending`), and the active set's open-time materialization
+    /// (invariant 2's parity arm) does not count here either.
     pub restored: usize,
+    /// Layer planes registered PENDING at open (W-B4 lazy tile load):
+    /// their sidecars are provenance-recorded, not decoded — they
+    /// materialize on first touch (a plane read, set activation) or stage
+    /// by streaming on an untouched save. Counts only `PlaneOwner::Layer`
+    /// registrations that survived the orphan filter AND the active
+    /// set's open materialization; Base planes stay eager.
+    pub pending: usize,
     /// Layer-mask planes uploaded byte-identically.
     pub masks_restored: usize,
-    /// Tiles skipped for size mismatch (loud — logged per tile).
+    /// Tiles skipped for size mismatch (loud — logged per tile). W-B4:
+    /// Base planes only — a pending layer plane's size check moves to its
+    /// materialization (decode → size-check → publish), so a layer
+    /// plane's mismatch surfaces at first touch, loudly, not at open.
     pub skipped: Vec<PaintTileSkip>,
     /// Whether any loaded Base plane holds a non-zero byte (§6.3): the
     /// dormancy decision's "Base is non-empty" arm. Scanned once at open
     /// (a fully-transparent Base baked nothing — its fills must evaluate,
-    /// not doze).
+    /// not doze). Base stays eager under W-B4, so this arm is unchanged.
     pub base_nonempty: bool,
 }
 
@@ -1101,6 +1114,40 @@ pub fn commit_paint_tiles(
                 }
             }
         }
+        // W-B4 lazy tile load: a still-pending tile stages by STREAMING
+        // its on-disk bytes through the two-phase commit — no decode, no
+        // GPU readback, no re-encode — and takes its commit mark from the
+        // same buffer (the hash is over file bytes; `mark_plane_committed`
+        // never needs pixels). The plane STAYS pending after the save (the
+        // streaming branch, not a materialize detour — the test pins it);
+        // a later in-place save clean-skips it like any committed plane
+        // (the clean-skip above runs first). The stream source is the
+        // registry's sidecar path: a save-as streams from the OPEN dir's
+        // file (the target dir holds no sidecar yet), exactly as today's
+        // readback keeps the pixels across a save-as.
+        if let Some(pending) = paint.pending_plane(owner, tile, &channel) {
+            match std::fs::read(&pending.sidecar) {
+                Ok(bytes) => {
+                    let entry = stage_paint_bytes(project_dir, &store, &name, &bytes)?;
+                    paint.mark_plane_committed(
+                        owner,
+                        tile,
+                        &channel,
+                        project_dir.to_path_buf(),
+                        blake3::hash(&bytes),
+                    );
+                    entries.push(entry);
+                    report.staged += 1;
+                }
+                Err(e) => {
+                    log::warn!(
+                        "paint save: {tag}/{channel} tile {tile} pending sidecar {} unreadable ({e:#}); skipping",
+                        pending.sidecar.display()
+                    );
+                }
+            }
+            continue;
+        }
         let Some(image) = paint.read_plane(owner, tile, &channel) else {
             // A failed readback keeps the artifact's previous sidecar
             // (if any): it is re-staged as-is so the commit does not
@@ -1252,9 +1299,19 @@ pub type OpenSeedRow = (
 );
 
 /// One loaded plane sidecar's decoded payload, keyed by its plane
-/// identity (owner, channel, tile) — the open-path plane census.
+/// identity (owner, channel, tile) — the open-path plane census. W-B4:
+/// this map holds the EAGER Base planes only; layer planes leave the
+/// census as pending registrations (the second return of
+/// [`collect_paint_tiles`]).
 pub type LoadedPlaneSidecars =
     std::collections::BTreeMap<(crate::paint_state::PlaneOwner, String, u16), (u32, u32, Vec<u8>)>;
+
+/// The layer planes found on disk but NOT decoded (W-B4 lazy tile load):
+/// plane identity → sidecar path. The loader registers these into the
+/// session's pending sidecar registry; their bytes stay on disk until
+/// first touch (read / set activation) or the save's streaming branch.
+pub type PendingPlaneSidecars =
+    std::collections::BTreeMap<(crate::paint_state::PlaneOwner, String, u16), PathBuf>;
 
 /// Every `(owner, channel, tile)` artifact currently on disk under `dir`
 /// (design §6.1's dual read, keyed on the sidecar's CONTENT, not on
@@ -1267,10 +1324,18 @@ pub type LoadedPlaneSidecars =
 /// relative name goes through [`parse_paint_sidecar_name`] — the single
 /// parse rule for both passes.
 /// trust boundary — so a rejected shape never reaches the session.
-pub fn collect_paint_tiles(dir: &Path) -> LoadedPlaneSidecars {
+///
+/// W-B4 lazy tile load: the flat and channel passes DECODE (Base stays
+/// eager — its bytes feed the §6.3 dormancy arm at open); the `layers/`
+/// pass only LISTS — each layer plane's sidecar path rides the returned
+/// [`PendingPlaneSidecars`] map, never its bytes. The orphan filter (live
+/// layers) runs at registration in [`load_paint_tiles_reported`], with
+/// the same log-and-skip rule the eager publish loop used.
+pub fn collect_paint_tiles(dir: &Path) -> (LoadedPlaneSidecars, PendingPlaneSidecars) {
     let mut found = std::collections::BTreeMap::new();
+    let mut pending = std::collections::BTreeMap::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return found;
+        return (found, pending);
     };
     let mut channel_dirs = Vec::new();
     let mut layers_dir = None;
@@ -1315,10 +1380,10 @@ pub fn collect_paint_tiles(dir: &Path) -> LoadedPlaneSidecars {
         }
     }
     let Some(layers) = layers_dir else {
-        return found;
+        return (found, pending);
     };
     let Ok(ids) = std::fs::read_dir(&layers) else {
-        return found;
+        return (found, pending);
     };
     for id_entry in ids.flatten() {
         let id_name = id_entry.file_name().to_string_lossy().into_owned();
@@ -1344,13 +1409,23 @@ pub fn collect_paint_tiles(dir: &Path) -> LoadedPlaneSidecars {
                 let Some((owner, channel, tile)) = parse_paint_sidecar_name(&rel) else {
                     continue;
                 };
+                // W-B4 lazy tile load: a layer plane registers PENDING —
+                // the sidecar's path rides the registry, its bytes stay on
+                // disk until first touch. The 4-component parse arm only
+                // ever yields `Layer(_)`, but the guard keeps the trust
+                // boundary honest: anything unexpected decodes eagerly,
+                // today's exact behavior.
+                if matches!(owner, crate::paint_state::PlaneOwner::Layer(_)) {
+                    pending.insert((owner, channel, tile), file.path());
+                    continue;
+                }
                 if let Some(decoded) = decode_paint_png(&file.path()) {
                     found.insert((owner, channel, tile), decoded);
                 }
             }
         }
     }
-    found
+    (found, pending)
 }
 
 /// Every `(layer, tile)` mask artifact currently on disk under `dir`:
@@ -1390,13 +1465,19 @@ pub fn load_paint_tiles_reported(
     // is the old project or the new one — never a torn mix.
     recover_paint_sidecar(project_dir);
     let dir = paint_sidecar_dir(project_dir);
-    let found = collect_paint_tiles(&dir);
+    // W-B4 lazy tile load: Base planes decode eagerly; layer planes ride
+    // back as pending registrations (sidecar paths, never bytes).
+    let (found, pending_sidecars) = collect_paint_tiles(&dir);
     let masks = collect_paint_masks(&dir);
     let mapping = std::fs::read_to_string(paint_set_sizes_path(project_dir))
         .ok()
         .and_then(|text| parse_paint_set_sizes(&text));
     let active = paint.active_set().to_string();
-    if found.is_empty() && masks.is_empty() {
+    // The pending registrations count as persisted paint: a project whose
+    // only planes are layer planes must NOT take the clear branch (today's
+    // eager load sees them decoded in `found`; the empty check must see
+    // them too, or the session would clear pixels that exist on disk).
+    if found.is_empty() && pending_sidecars.is_empty() && masks.is_empty() {
         // No paint persisted: the newly opened document must not show the
         // previous document's pixels (the layer stack is replaced
         // wholesale on open; the paint follows the same rule).
@@ -1513,15 +1594,26 @@ pub fn load_paint_tiles_reported(
             // (every key shares owner and channel).
             paint.clear_tile_assignments();
             let mut tile_ids: Vec<u16> = found.keys().map(|(_, _, tile)| *tile).collect();
+            // W-B4: pending layer planes' tiles join the v1 assignment
+            // too (the registration loop below resolves their sets) — a
+            // hand-crafted shape only: a real v1 project carries no
+            // `layers/` tree, so `found` is never empty under a None
+            // mapping (see the first-dims guard below).
+            tile_ids.extend(pending_sidecars.keys().map(|(_, _, tile)| *tile));
             tile_ids.dedup();
             for tile in &tile_ids {
                 paint.assign_tile_to_set(*tile, &active);
             }
-            let (first_width, first_height, _) = found
+            let (first_width, first_height) = found
                 .values()
                 .next()
-                .cloned()
-                .expect("found is non-empty here");
+                .map(|(width, height, _)| (*width, *height))
+                .unwrap_or_else(|| {
+                    // No decoded plane at all (pending-only): the v1 rule
+                    // has no dims to lead with — the session's live size
+                    // stands (the migration degrades, never panics).
+                    paint.target_size()
+                });
             paint.resize_set(&active, first_width, first_height);
         }
     }
@@ -1530,18 +1622,37 @@ pub fn load_paint_tiles_reported(
         return PaintLoadReport::default();
     }
     let mut report = PaintLoadReport::default();
-    for ((owner, channel, tile), (width, height, bytes)) in found {
-        // Orphans (a saved plane whose layer is not in the loaded stack)
-        // never enter the session (§6.4): ignored with a log, pruned by
-        // the next save's manifest.
+    // W-B4 lazy tile load: register the pending sidecars. Orphan layer
+    // planes (a saved plane whose layer is not in the loaded stack) never
+    // enter the registry — the same log-and-skip rule the eager publish
+    // loop's orphan filter used, moved to registration time (invariant 1:
+    // filtered BEFORE the session sees them, so `planes_present` never
+    // names an orphan and the version decision never counts one). Every
+    // registration resolves its tile's set (the mapping's authority, else
+    // the active set — the resolution the eager publish loop recorded per
+    // plane), so the next save's mapping stays exact.
+    for ((owner, channel, tile), sidecar) in &pending_sidecars {
         if let crate::paint_state::PlaneOwner::Layer(id) = owner {
-            if !live.contains(&id) {
+            if !live.contains(id) {
                 log::warn!(
                     "paint open: layer {id}/{channel} tile {tile} has no live layer; ignoring"
                 );
                 continue;
             }
         }
+        let set = paint.set_of_tile(*tile).to_string();
+        paint.assign_tile_to_set(*tile, &set);
+        paint.register_pending_plane(
+            *owner,
+            *tile,
+            channel,
+            project_dir.to_path_buf(),
+            sidecar.clone(),
+        );
+    }
+    // The publish loop below walks `found` — the EAGER Base census only
+    // (W-B4: layer planes registered pending above, never decoded here).
+    for ((owner, channel, tile), (width, height, bytes)) in found {
         // §6.3's "Base is non-empty" arm (see `PaintLoadReport`): any
         // non-zero byte in any loaded Base plane.
         if matches!(owner, crate::paint_state::PlaneOwner::Base)
@@ -1628,6 +1739,37 @@ pub fn load_paint_tiles_reported(
             log::warn!("paint open: mask {layer}/tile {tile} upload failed; skipping");
         }
     }
+    // W-B4's open-time parity (invariant 2): the ACTIVE set's pending
+    // planes materialize here — synchronously, whole-set — so the set
+    // that is displayable at open renders exactly today's eager pixels
+    // (an activated set can never render empty or stale). The shell's
+    // open path activates the set BEFORE the sidecar load (main.rs's
+    // `set_active_set` runs ahead of `load_paint_tiles_reported`), so
+    // this loader arm is the seam that covers it without touching the
+    // shell; parked sets stay pending until activation/read/save-stream.
+    // A budget refusal logs and stays pending (§1.3).
+    let active_pending: Vec<(crate::paint_state::PlaneOwner, u16, String)> = paint
+        .pending_plane_keys()
+        .into_iter()
+        .filter(|(_, tile, _)| paint.set_of_tile(*tile) == active)
+        .collect();
+    let mut activated = 0usize;
+    for (owner, tile, channel) in active_pending {
+        match paint.materialize_plane(owner, tile, &channel) {
+            Ok(true) => activated += 1,
+            Ok(false) => {}
+            Err(refusal) => {
+                log::warn!(
+                    "paint open: {owner:?}/{tile}/{channel} stays pending on open ({refusal:?})"
+                );
+            }
+        }
+    }
+    if activated > 0 {
+        log::info!("paint open: {activated} active-set layer plane(s) materialized at open");
+    }
+    report.pending = paint.pending_sidecar_count();
+    log::info!("paint open: layer planes pending: {}", report.pending);
     if let Err(e) = paint.process_pending() {
         log::warn!("paint open: upload drain failed: {e:#}");
     }
@@ -2406,6 +2548,8 @@ mod tests {
             report,
             PaintLoadReport {
                 restored: 2,
+                // W-B4: Base-only fixture — no layer planes, nothing pending.
+                pending: 0,
                 masks_restored: 0,
                 skipped: Vec::new(),
                 // The fixture paints Base (non-zero bytes): the §6.3
@@ -2589,6 +2733,8 @@ mod tests {
             report,
             PaintLoadReport {
                 restored: 2,
+                // W-B4: Base-only fixture — no layer planes, nothing pending.
+                pending: 0,
                 masks_restored: 0,
                 skipped: Vec::new(),
                 // The fixture paints Base (non-zero bytes): the §6.3
@@ -2662,6 +2808,8 @@ mod tests {
             report,
             PaintLoadReport {
                 restored: 2,
+                // W-B4: Base-only fixture — no layer planes, nothing pending.
+                pending: 0,
                 masks_restored: 0,
                 skipped: Vec::new(),
                 // The fixture paints Base (non-zero bytes): the §6.3
@@ -2849,6 +2997,8 @@ mod tests {
             report,
             PaintLoadReport {
                 restored: 1,
+                // W-B4: Base-only fixture — no layer planes, nothing pending.
+                pending: 0,
                 masks_restored: 0,
                 skipped: Vec::new(),
                 // The fixture paints Base (non-zero bytes): the §6.3
@@ -2917,6 +3067,8 @@ mod tests {
             report,
             PaintLoadReport {
                 restored: 1,
+                // W-B4: Base-only fixture — no layer planes, nothing pending.
+                pending: 0,
                 masks_restored: 0,
                 skipped: Vec::new(),
                 // The fixture paints Base (non-zero bytes): the §6.3
@@ -2947,6 +3099,8 @@ mod tests {
             report,
             PaintLoadReport {
                 restored: 0,
+                // W-B4: empty sidecar — nothing pending.
+                pending: 0,
                 masks_restored: 0,
                 skipped: Vec::new(),
                 // The fixture's Base is empty (fully transparent): the
@@ -3123,13 +3277,19 @@ mod tests {
         );
 
         // Open with the layer live: both planes restore byte-identical.
+        // W-B4: `restored` counts the EAGER Base plane only; the layer
+        // plane registers pending — and this fixture's tile 1001 sits in
+        // the default set, which IS the fresh session's active set, so
+        // the loader's open-time active-set arm (invariant 2's parity)
+        // materializes it before the report is built: `pending: 0`.
         let mut fresh =
             paint_state::PaintState::new(device.clone(), queue.clone()).expect("fresh builds");
         let report = load_paint_tiles_reported(&mut fresh, &dir, &live);
         assert_eq!(
             report,
             PaintLoadReport {
-                restored: 2,
+                restored: 1,
+                pending: 0,
                 masks_restored: 0,
                 skipped: Vec::new(),
                 // The fixture paints Base (non-zero bytes): the §6.3
@@ -3281,7 +3441,12 @@ mod tests {
 
         let mut fresh = paint_state::PaintState::new(device, queue).expect("fresh builds");
         let report = load_paint_tiles_reported(&mut fresh, &dir_b, &live);
-        assert_eq!(report.restored, 3);
+        // W-B4: `restored` counts the eager Base plane only; the two
+        // layer planes ride back pending — and tile 1001 sits in the
+        // default set (the fresh session's active), so the loader's
+        // open-time active-set arm materializes them (pending: 0).
+        assert_eq!(report.restored, 1);
+        assert_eq!(report.pending, 0);
         let reopened_base = fresh
             .read_plane(paint_state::PlaneOwner::Base, 1001, "baseColor")
             .expect("Base reopens");
@@ -3354,10 +3519,14 @@ mod tests {
         );
 
         // Reopen: Base is still exactly Base (no layer folded in) and the
-        // layer plane is intact — no per-cycle copy.
+        // layer plane is intact — no per-cycle copy. W-B4: `restored`
+        // counts the eager Base plane only; the layer plane rides back
+        // pending and the loader's open-time active-set arm (tile 1001
+        // sits in the default set) materializes it.
         let mut fresh = paint_state::PaintState::new(device, queue).expect("fresh builds");
         let report = load_paint_tiles_reported(&mut fresh, &dir, &live);
-        assert_eq!(report.restored, 2);
+        assert_eq!(report.restored, 1);
+        assert_eq!(report.pending, 0);
         let reopened_base = fresh
             .read_plane(paint_state::PlaneOwner::Base, 1001, "baseColor")
             .expect("Base reopens");
@@ -4122,5 +4291,568 @@ mod tests {
             .expect("the stranded plane reads back");
         assert_eq!(after.data, bytes);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ====================================================================
+    // W-B4 lazy tile load: the pending sidecar registry, first-touch
+    // materialization, and the streaming untouched save. The fixture is
+    // the brief's shape — two layers (7, 8), two channels (baseColor +
+    // height), two tiles (1001→"Body", 1002→"Cloak") — saved through the
+    // REAL save path, so every test below opens a genuine v2 sidecar.
+    // ====================================================================
+
+    /// The W-B4 fixture: a painted v2 project on disk + every plane's
+    /// exact bytes, for the byte-exact assertions below.
+    struct LazyFixture {
+        dir: PathBuf,
+        base_1001: Vec<u8>,
+        base_1002: Vec<u8>,
+        l7_base: Vec<u8>,
+        l7_height: Vec<u8>,
+        l8_base: Vec<u8>,
+        l8_height: Vec<u8>,
+    }
+
+    impl LazyFixture {
+        /// The four layer-plane keys (owner, tile, channel) the fixture
+        /// saves — the pending registry's expected contents.
+        fn layer_keys(&self) -> Vec<(paint_state::PlaneOwner, u16, &'static str)> {
+            vec![
+                (paint_state::PlaneOwner::Layer(7), 1001, "baseColor"),
+                (paint_state::PlaneOwner::Layer(7), 1001, "height"),
+                (paint_state::PlaneOwner::Layer(8), 1002, "baseColor"),
+                (paint_state::PlaneOwner::Layer(8), 1002, "height"),
+            ]
+        }
+
+        fn layer_bytes(&self, owner: paint_state::PlaneOwner, tile: u16, channel: &str) -> Vec<u8> {
+            match (owner, tile, channel) {
+                (paint_state::PlaneOwner::Layer(7), 1001, "baseColor") => self.l7_base.clone(),
+                (paint_state::PlaneOwner::Layer(7), 1001, "height") => self.l7_height.clone(),
+                (paint_state::PlaneOwner::Layer(8), 1002, "baseColor") => self.l8_base.clone(),
+                (paint_state::PlaneOwner::Layer(8), 1002, "height") => self.l8_height.clone(),
+                _ => panic!("not a fixture layer plane"),
+            }
+        }
+    }
+
+    /// Builds + saves the fixture (512² planes for speed; the seeds pin
+    /// (0,0) exactly as the round-trip tests' guards do).
+    fn lazy_fixture(device: wgpu::Device, queue: wgpu::Queue, label: &str) -> LazyFixture {
+        let mut paint =
+            paint_state::PaintState::with_target_size(device, queue, 512).expect("paint builds");
+        // Tile 1001 → "Body" (adopted at the target's real 512), tile
+        // 1002 → "Cloak" (resized to 512 before its planes publish).
+        paint.assign_tile_to_set(1001, "Body");
+        paint.ensure_set("Cloak");
+        paint.resize_set("Cloak", 512, 512);
+        paint.assign_tile_to_set(1002, "Cloak");
+        let fx = LazyFixture {
+            dir: unique_temp_dir(label),
+            base_1001: pattern_bytes(512, 512, 3),
+            base_1002: pattern_bytes(512, 512, 5),
+            l7_base: pattern_bytes(512, 512, 11),
+            l7_height: pattern_bytes(512, 512, 13),
+            l8_base: pattern_bytes(512, 512, 17),
+            l8_height: pattern_bytes(512, 512, 19),
+        };
+        std::fs::create_dir_all(&fx.dir).unwrap();
+        for (owner, tile, channel, bytes) in [
+            (
+                paint_state::PlaneOwner::Base,
+                1001u16,
+                "baseColor",
+                fx.base_1001.clone(),
+            ),
+            (
+                paint_state::PlaneOwner::Base,
+                1002u16,
+                "baseColor",
+                fx.base_1002.clone(),
+            ),
+            (
+                paint_state::PlaneOwner::Layer(7),
+                1001,
+                "baseColor",
+                fx.l7_base.clone(),
+            ),
+            (
+                paint_state::PlaneOwner::Layer(7),
+                1001,
+                "height",
+                fx.l7_height.clone(),
+            ),
+            (
+                paint_state::PlaneOwner::Layer(8),
+                1002,
+                "baseColor",
+                fx.l8_base.clone(),
+            ),
+            (
+                paint_state::PlaneOwner::Layer(8),
+                1002,
+                "height",
+                fx.l8_height.clone(),
+            ),
+        ] {
+            assert!(
+                paint
+                    .publish_plane(owner, tile, channel, 512, 512, bytes)
+                    .is_ok(),
+                "the fixture's {owner:?}/{tile}/{channel} publishes"
+            );
+        }
+        paint.process_pending().expect("uploads land");
+        assert_eq!(
+            save_paint_tiles(&mut paint, &fx.dir, &live_layers(&[7, 8]), &[]),
+            6,
+            "the fixture stages 2 Base + 4 layer planes"
+        );
+        fx
+    }
+
+    /// Criterion 1 + the registry's core: open registers the layer
+    /// planes as PENDING (sidecar paths, never bytes) — `report.pending`
+    /// counts them, `restored` keeps counting the eager Base restores,
+    /// and NOTHING materializes (a materialized plane drops its pending
+    /// entry, so the count alone pins "zero materialized"). The fixture's
+    /// tiles sit in "Body"/"Cloak" — neither is the fresh session's
+    /// active set — so the open-time active-set arm has nothing to do.
+    #[test]
+    fn lazy_open_registers_layer_planes_without_decoding() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let fx = lazy_fixture(device.clone(), queue.clone(), "wb4-lazy-open");
+        let mut fresh =
+            paint_state::PaintState::new(device, queue).expect("fresh paint state builds");
+        let report = load_paint_tiles_reported(&mut fresh, &fx.dir, &live_layers(&[7, 8]));
+        assert_eq!(
+            report,
+            PaintLoadReport {
+                restored: 2,
+                pending: 4,
+                masks_restored: 0,
+                skipped: Vec::new(),
+                // The fixture paints Base (non-zero bytes): the §6.3
+                // non-empty arm fires — Base stays eager, unchanged.
+                base_nonempty: true,
+            },
+            "Base restores eagerly; the four layer planes register pending"
+        );
+        // Zero materialized Layer planes: every layer key is pending,
+        // and the census holds exactly the 2 Base + 4 pending keys —
+        // nothing else materialized, nothing committed (a materialized
+        // plane carries its open-time commit mark).
+        for (owner, tile, channel) in fx.layer_keys() {
+            assert!(
+                fresh.is_plane_pending(owner, tile, channel),
+                "{owner:?}/{tile}/{channel} must register pending"
+            );
+            assert!(
+                fresh.plane_committed(owner, tile, channel).is_none(),
+                "{owner:?}/{tile}/{channel} was never published (zero materialized)"
+            );
+        }
+        let present = fresh.planes_present();
+        assert_eq!(present.len(), 6, "2 Base + 4 pending, nothing else");
+        for (owner, tile, channel) in fx.layer_keys() {
+            assert!(
+                present.contains(&(owner, tile, channel.to_string())),
+                "the census carries the pending key {owner:?}/{tile}/{channel}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Criterion 3: first touch materializes — the first read returns
+    /// the sidecar's EXACT pixels, the pending entry is gone, the commit
+    /// mark landed from the same buffer (hash over the sidecar's file
+    /// bytes), and the second read hits the materialized plane.
+    #[test]
+    fn read_plane_materializes_pending_plane_with_exact_bytes() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let fx = lazy_fixture(device.clone(), queue.clone(), "wb4-first-touch");
+        let mut fresh =
+            paint_state::PaintState::new(device, queue).expect("fresh paint state builds");
+        load_paint_tiles_reported(&mut fresh, &fx.dir, &live_layers(&[7, 8]));
+        let owner = paint_state::PlaneOwner::Layer(7);
+        assert!(fresh.is_plane_pending(owner, 1001, "baseColor"));
+        let first = fresh
+            .read_plane(owner, 1001, "baseColor")
+            .expect("the first read materializes the pending plane");
+        assert_eq!((first.width, first.height), (512, 512));
+        assert_eq!(first.data, fx.l7_base, "the sidecar's exact pixels");
+        assert!(
+            !fresh.is_plane_pending(owner, 1001, "baseColor"),
+            "the pending entry is gone after materialization"
+        );
+        // The commit mark: over the sidecar's FILE bytes (the contract
+        // `mark_plane_committed` pins). The lazy materialization path
+        // re-reads the file for the hash (decode-then-hash-re-read —
+        // Deviation 2(c) of the kill report; the bytes-decode sibling is
+        // the owed out-of-wall follow-up), so the mark is asserted
+        // against the on-disk bytes below.
+        let (dir, hash) = fresh
+            .plane_committed(owner, 1001, "baseColor")
+            .expect("materialization commits the mark");
+        assert_eq!(dir, fx.dir);
+        let on_disk = std::fs::read(paint_plane_path(&fx.dir, owner, "baseColor", 1001)).unwrap();
+        assert_eq!(hash, blake3::hash(&on_disk), "hash over the file bytes");
+        // The second read hits the materialized plane — same bytes.
+        let second = fresh
+            .read_plane(owner, 1001, "baseColor")
+            .expect("the second read hits the materialized plane");
+        assert_eq!(second.data, fx.l7_base);
+        // The sibling channel materializes on ITS first touch (per key).
+        assert!(fresh.is_plane_pending(owner, 1001, "height"));
+        let height = fresh
+            .read_plane(owner, 1001, "height")
+            .expect("the height channel materializes on its own first read");
+        assert_eq!(height.data, fx.l7_height);
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Criterion 7 + invariant 6: lazy open → untouched in-place save →
+    /// every layer-plane sidecar byte-identical, the planes STILL pending
+    /// after the save (the streaming branch, not a materialize detour),
+    /// and nothing reads back (§8 T20's observable). Reopen restores
+    /// everything byte-identical.
+    #[test]
+    fn open_then_untouched_save_preserves_layer_planes_byte_identically() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let fx = lazy_fixture(device.clone(), queue.clone(), "wb4-untouched-save");
+        let mut fresh = paint_state::PaintState::new(device.clone(), queue.clone())
+            .expect("fresh paint state builds");
+        let report = load_paint_tiles_reported(&mut fresh, &fx.dir, &live_layers(&[7, 8]));
+        assert_eq!(report.pending, 4, "can-fail guard: four planes pending");
+        let before: Vec<(PathBuf, Vec<u8>)> = fx
+            .layer_keys()
+            .iter()
+            .map(|(owner, tile, channel)| {
+                let path = paint_plane_path(&fx.dir, *owner, channel, *tile);
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        let live = live_layers(&[7, 8]);
+        let save =
+            commit_paint_tiles(&mut fresh, &fx.dir, &live, &[]).expect("the in-place save commits");
+        assert_eq!(
+            save,
+            PaintSaveReport {
+                staged: 6,
+                read_back: 0,
+            },
+            "2 Base clean-skips + 4 streamed pending planes; NOTHING reads back"
+        );
+        // Every layer-plane sidecar byte-identical after the save…
+        for (path, bytes) in &before {
+            assert_eq!(
+                &std::fs::read(path).unwrap(),
+                bytes,
+                "{} streamed byte-identically",
+                path.display()
+            );
+        }
+        // …and the planes are STILL pending (the streaming branch proved
+        // itself: a materialize detour would have dropped the entries).
+        for (owner, tile, channel) in fx.layer_keys() {
+            assert!(
+                fresh.is_plane_pending(owner, tile, channel),
+                "{owner:?}/{tile}/{channel} stays pending after the save"
+            );
+        }
+        // Reopen: every plane restores byte-identical (the four pending
+        // register again; the Base planes eager-restore).
+        let mut reopened = paint_state::PaintState::new(device, queue).expect("reopen builds");
+        let report = load_paint_tiles_reported(&mut reopened, &fx.dir, &live);
+        assert_eq!(report.restored, 2);
+        assert_eq!(report.pending, 4);
+        for (owner, tile, channel) in fx.layer_keys() {
+            let image = reopened
+                .read_plane(owner, tile, channel)
+                .expect("the reopened plane reads");
+            assert_eq!(image.data, fx.layer_bytes(owner, tile, channel));
+        }
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Criterion 4 + invariant 2: two painted sets; activating the parked
+    /// one materializes ITS pending planes as a whole set — every tile
+    /// reads exact bytes, no empty read — while the other set stays
+    /// pending until its own activation/read.
+    #[test]
+    fn set_activation_materializes_parked_set_planes() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let fx = lazy_fixture(device.clone(), queue.clone(), "wb4-set-activation");
+        let mut fresh =
+            paint_state::PaintState::new(device, queue).expect("fresh paint state builds");
+        let report = load_paint_tiles_reported(&mut fresh, &fx.dir, &live_layers(&[7, 8]));
+        assert_eq!(report.pending, 4, "can-fail guard: both sets parked");
+        // Activate the parked "Cloak" set: its planes (layer 8, tile
+        // 1002) materialize as a whole set — BEFORE the set is
+        // displayable, so it can never render empty or stale.
+        fresh.set_active_set("Cloak");
+        for (owner, tile, channel, want) in [
+            (
+                paint_state::PlaneOwner::Layer(8),
+                1002u16,
+                "baseColor",
+                &fx.l8_base,
+            ),
+            (
+                paint_state::PlaneOwner::Layer(8),
+                1002,
+                "height",
+                &fx.l8_height,
+            ),
+        ] {
+            assert!(
+                !fresh.is_plane_pending(owner, tile, channel),
+                "activation materialized {owner:?}/{tile}/{channel}"
+            );
+            let image = fresh
+                .read_plane(owner, tile, channel)
+                .expect("the activated set's plane reads — no empty read");
+            assert_eq!(&image.data, want, "exact bytes, no stale pixels");
+            assert!(
+                image.data.iter().any(|&b| b != 0),
+                "the read is non-blank (can-fail guard)"
+            );
+        }
+        // "Body" (layer 7) stays pending until its own touch.
+        assert!(fresh.is_plane_pending(paint_state::PlaneOwner::Layer(7), 1001, "baseColor"));
+        assert!(fresh.is_plane_pending(paint_state::PlaneOwner::Layer(7), 1001, "height"));
+        let body = fresh
+            .read_plane(paint_state::PlaneOwner::Layer(7), 1001, "baseColor")
+            .expect("the read materializes Body's plane");
+        assert_eq!(body.data, fx.l7_base);
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Criterion 5 + invariant 1: the lifecycle clear resets the pending
+    /// registry — after `clear_layer_planes`: no pending entry, no layer
+    /// key in `planes_present` (a pending entry never outlives its
+    /// document; all three clear call sites route through here).
+    #[test]
+    fn clear_layer_planes_resets_pending_registry() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let fx = lazy_fixture(device.clone(), queue.clone(), "wb4-clear-registry");
+        let mut fresh =
+            paint_state::PaintState::new(device, queue).expect("fresh paint state builds");
+        load_paint_tiles_reported(&mut fresh, &fx.dir, &live_layers(&[7, 8]));
+        assert_eq!(
+            fresh.pending_sidecar_count(),
+            4,
+            "can-fail guard: the registry holds four entries"
+        );
+        fresh.clear_layer_planes();
+        assert_eq!(fresh.pending_sidecar_count(), 0, "the registry reset");
+        for (owner, tile, channel) in fx.layer_keys() {
+            assert!(!fresh.is_plane_pending(owner, tile, channel));
+        }
+        assert!(
+            !fresh
+                .planes_present()
+                .iter()
+                .any(|(owner, _, _)| matches!(owner, paint_state::PlaneOwner::Layer(_))),
+            "no layer key survives the clear (pending included)"
+        );
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Invariant 1's registration-time orphan filter: a plane for a layer
+    /// id outside `live` is skipped with the existing log rule and the
+    /// registry holds NOTHING for it — `planes_present` never names the
+    /// orphan, the version decision never counts it, and its sidecar file
+    /// stays untouched on disk.
+    #[test]
+    fn orphan_layer_planes_never_register() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let fx = lazy_fixture(device.clone(), queue.clone(), "wb4-orphan-registry");
+        let mut half =
+            paint_state::PaintState::new(device, queue).expect("fresh paint state builds");
+        // Open with layer 8 ORPHANED (not in the loaded stack).
+        let report = load_paint_tiles_reported(&mut half, &fx.dir, &live_layers(&[7]));
+        assert_eq!(
+            report.pending, 2,
+            "only layer 7's planes register (layer 8 is an orphan)"
+        );
+        assert_eq!(report.restored, 2, "Base restores unchanged");
+        for channel in ["baseColor", "height"] {
+            assert!(
+                !half.is_plane_pending(paint_state::PlaneOwner::Layer(8), 1002, channel),
+                "the orphan never enters the registry"
+            );
+        }
+        assert!(
+            !half
+                .planes_present()
+                .iter()
+                .any(|(owner, ..)| matches!(owner, paint_state::PlaneOwner::Layer(8))),
+            "planes_present never names the orphan"
+        );
+        assert!(
+            paint_plane_path(
+                &fx.dir,
+                paint_state::PlaneOwner::Layer(8),
+                "baseColor",
+                1002
+            )
+            .exists(),
+            "the orphan's sidecar file stays untouched on disk"
+        );
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Invariant 5 (budget honesty): a budget refusal leaves the plane
+    /// PENDING — never silently empty — and the next touch retries. The
+    /// cap lands BELOW the prospective bytes (2 MiB of Base targets +
+    /// 1 MiB plane + 1 MiB new cache = 4 MiB); a 3 MiB cap refuses, the
+    /// read returns None, the entry stays pending; raising the cap and
+    /// touching again yields the exact bytes.
+    #[test]
+    fn budget_refusal_keeps_plane_pending() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let fx = lazy_fixture(device.clone(), queue.clone(), "wb4-budget-refusal");
+        let mut fresh =
+            paint_state::PaintState::new(device, queue).expect("fresh paint state builds");
+        load_paint_tiles_reported(&mut fresh, &fx.dir, &live_layers(&[7, 8]));
+        let owner = paint_state::PlaneOwner::Layer(7);
+        // 3 MiB < the 4 MiB prospective (2 MiB Base targets + plane + cache).
+        fresh.set_plane_hard_cap_bytes(3 * 1024 * 1024);
+        assert!(
+            fresh.read_plane(owner, 1001, "baseColor").is_none(),
+            "the refusal reads None — never an empty plane"
+        );
+        assert!(
+            fresh.is_plane_pending(owner, 1001, "baseColor"),
+            "the refusal keeps the entry pending (§1.3)"
+        );
+        // Raise the cap; the next touch retries and lands exact bytes.
+        fresh.set_plane_hard_cap_bytes(u64::MAX);
+        let after = fresh
+            .read_plane(owner, 1001, "baseColor")
+            .expect("the retry materializes");
+        assert_eq!(after.data, fx.l7_base);
+        assert!(!fresh.is_plane_pending(owner, 1001, "baseColor"));
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Invariant 3 (dormancy parity): at open, before ANY read, the
+    /// census carries the pending layer-plane keys — the exact input the
+    /// dormancy seeding consumes — so `planed`/`has_planes` see today's
+    /// eager answers (both layers planed → Clean), and the `base_nonempty`
+    /// arm fires (Base eager, painted). The existing dormancy fixtures
+    /// (the `base_nonempty: true` pins above) stay green unmodified —
+    /// this test pins the pending-side input that keeps them green.
+    #[test]
+    fn dormancy_inputs_unchanged_with_pending_planes() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let fx = lazy_fixture(device.clone(), queue.clone(), "wb4-dormancy-inputs");
+        let mut fresh =
+            paint_state::PaintState::new(device, queue).expect("fresh paint state builds");
+        let report = load_paint_tiles_reported(&mut fresh, &fx.dir, &live_layers(&[7, 8]));
+        // At open, before any read: the census carries the pending keys.
+        let present = fresh.planes_present();
+        for (owner, tile, channel) in fx.layer_keys() {
+            assert!(
+                present.contains(&(owner, tile, channel.to_string())),
+                "the dormancy input carries {owner:?}/{tile}/{channel} at open"
+            );
+        }
+        // The seeding's `planed` set (main.rs's shape): both layers.
+        let planed: std::collections::HashSet<u64> = present
+            .iter()
+            .filter_map(|(owner, _, _)| match owner {
+                paint_state::PlaneOwner::Layer(id) => Some(*id),
+                paint_state::PlaneOwner::Base => None,
+            })
+            .collect();
+        assert!(planed.contains(&7) && planed.contains(&8));
+        // The verdicts: planes present → Clean (never re-evaluated);
+        // Base eager + painted → the non-empty arm fires.
+        assert_eq!(
+            dormancy_for(true, false, false, report.base_nonempty),
+            LayerDormancy::Clean
+        );
+        assert!(report.base_nonempty);
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Criterion 2's structural pin (the brief's fallback clause: "the
+    /// hash-from-same-buffer structure is the assertion, recorded in the
+    /// report"). The bytes-decode sibling for the EAGER open path is the
+    /// recorded out-of-wall follow-up — umber-export's reader is
+    /// path-based, and a bytes sibling (umber-export) or a `png` dep
+    /// (umber-paint) are both outside this kill's lock wall. What IS
+    /// pinnable in-wall, and what this test pins: the STREAMING save's
+    /// one-read structure — every pending tile stages from ONE read of
+    /// its sidecar (bytes unchanged = no re-encode), the commit mark's
+    /// hash equals blake3 of those same bytes (one buffer served stage +
+    /// hash), nothing reads back (no decode detour), and the planes stay
+    /// pending.
+    #[test]
+    fn single_read_shared_between_decode_and_commit_hash() {
+        let Some((device, queue)) = try_request_device() else {
+            return;
+        };
+        let fx = lazy_fixture(device.clone(), queue.clone(), "wb4-single-read");
+        let mut fresh =
+            paint_state::PaintState::new(device, queue).expect("fresh paint state builds");
+        load_paint_tiles_reported(&mut fresh, &fx.dir, &live_layers(&[7, 8]));
+        let before: Vec<(PathBuf, Vec<u8>)> = fx
+            .layer_keys()
+            .iter()
+            .map(|(owner, tile, channel)| {
+                let path = paint_plane_path(&fx.dir, *owner, channel, *tile);
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        let report = commit_paint_tiles(&mut fresh, &fx.dir, &live_layers(&[7, 8]), &[])
+            .expect("the untouched save commits");
+        assert_eq!(report.read_back, 0, "no decode/readback detour");
+        for (path, bytes) in &before {
+            let on_disk = std::fs::read(path).unwrap();
+            assert_eq!(
+                &on_disk,
+                bytes,
+                "{} streamed from one read — never re-encoded",
+                path.display()
+            );
+        }
+        // The commit marks: hash over the SAME buffer the stage used.
+        for (owner, tile, channel) in fx.layer_keys() {
+            let (_, hash) = fresh
+                .plane_committed(owner, tile, channel)
+                .expect("the streaming save marked the plane committed");
+            let path = paint_plane_path(&fx.dir, owner, channel, tile);
+            assert_eq!(
+                hash,
+                blake3::hash(&std::fs::read(&path).unwrap()),
+                "{owner:?}/{tile}/{channel}: the mark's hash is the staged buffer's"
+            );
+            assert!(
+                fresh.is_plane_pending(owner, tile, channel),
+                "{owner:?}/{tile}/{channel} stays pending (streaming, not materializing)"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&fx.dir);
     }
 }

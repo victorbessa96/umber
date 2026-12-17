@@ -736,6 +736,23 @@ impl Plane {
     }
 }
 
+/// A layer plane registered at open but NOT decoded (W-B4 lazy tile
+/// load): the sidecar's provenance, materialized on first touch (a
+/// plane read, set activation, or the save's streaming branch). The
+/// registry never holds pixel bytes — only where they live. Base planes
+/// stay eager (their bytes feed the §6.3 dormancy arm at open), so only
+/// `PlaneOwner::Layer` planes ever register.
+#[derive(Debug, Clone)]
+pub struct PendingPlane {
+    /// The project dir the sidecar was committed from — the save's
+    /// clean-skip compares against it, and the commit mark records it.
+    pub dir: PathBuf,
+    /// The sidecar PNG's path: the lazy path's decode source (and the
+    /// untouched save's streaming source — a save-as streams from HERE,
+    /// never from a target dir that holds no sidecar yet).
+    pub sidecar: PathBuf,
+}
+
 /// Why [`PaintState::rename_channel`] refused to move a channel's planes
 /// (w5-channel-rename-planes design brief, Target 1). A refusal changes
 /// nothing: no plane, override or history entry moved. No field is named
@@ -1283,6 +1300,16 @@ pub struct PaintState {
     /// both stores). Cleared by [`Self::clear_layer_planes`] and by any
     /// write to the plane it names.
     plane_committed: BTreeMap<(PlaneOwner, u16, String), (PathBuf, [u8; 32])>,
+    /// The pending sidecar registry (W-B4 lazy tile load): layer planes
+    /// registered at open but NOT decoded — keyed like `planes`, holding
+    /// each sidecar's provenance ([`PendingPlane`]). Reset by
+    /// [`Self::clear_layer_planes`]; entries leave on materialization
+    /// (read / set activation), on a live publish to the key, or when
+    /// their layer leaves the stack. [`Self::planes_present`] unions
+    /// this in, so every consumer (dormancy seeding, the version
+    /// decision, the save census, the fill-layer gates) sees the same
+    /// plane set today's eager load produced.
+    pending_sidecars: BTreeMap<(PlaneOwner, u16, String), PendingPlane>,
     /// The composite cache (§4.2's lazy cache rule): one thread per
     /// `(tile, channel)` that has at least one layer-owned plane, born
     /// `Full`-dirty so it can never be read uncomposited. A `(tile,
@@ -1668,6 +1695,7 @@ impl PaintState {
             )]),
             planes: BTreeMap::new(),
             plane_committed: BTreeMap::new(),
+            pending_sidecars: BTreeMap::new(),
             cache: BTreeMap::new(),
             cache_dirty: BTreeMap::new(),
             coalesced_fulls: BTreeSet::new(),
@@ -1788,6 +1816,28 @@ impl PaintState {
     pub fn set_active_set(&mut self, name: &str) {
         self.ensure_set(name);
         self.active_set = name.to_string();
+        // W-B4 lazy tile load: the activating set's pending planes
+        // materialize as a whole set — BEFORE the set is displayable, so
+        // an activated set can never render empty or stale pixels
+        // (invariant 2). Every switch path routes through here
+        // (set_switch.rs's `switch_active_set`, the shell's adopt points),
+        // so no switch site needs touching. Budget refusals log and stay
+        // pending (§1.3's retry-on-next-touch); v1 is synchronous
+        // whole-set materialization (async/progressive switching is the
+        // recorded follow-up).
+        let keys: Vec<(PlaneOwner, u16, String)> = self
+            .pending_sidecars
+            .keys()
+            .filter(|(_, tile, _)| self.set_of_tile(*tile) == name)
+            .cloned()
+            .collect();
+        for (owner, tile, channel) in keys {
+            if let Err(refusal) = self.materialize_plane(owner, tile, &channel) {
+                log::warn!(
+                    "paint: {owner:?}/{tile}/{channel} stays pending on set activation ({refusal:?})"
+                );
+            }
+        }
     }
 
     /// The active texture set's name.
@@ -3466,6 +3516,21 @@ impl PaintState {
         if self.plane_exists(owner, tile, channel) {
             return Ok(false);
         }
+        // W-B4 lazy tile load: a registered-but-pending sidecar
+        // materializes from its on-disk bytes — NEVER an empty plane — so
+        // a touch (a read, a set activation, a stroke's first batch) can
+        // not render empty or stale pixels. The budget checkpoint runs
+        // inside the pending materialization (one cap, same §1.3 rule):
+        // a refusal leaves the entry PENDING and retries on the next
+        // touch; an unreadable/corrupt sidecar drops the entry loudly
+        // (the open path's skip rule, moved to touch time).
+        if let Some(pending) = self
+            .pending_sidecars
+            .get(&(owner, tile, channel.to_string()))
+            .cloned()
+        {
+            return self.materialize_pending_plane(pending, owner, tile, channel);
+        }
         let (width, height) = self.tile_channel_size(tile, channel);
         let plane_len = width as u64 * height as u64 * 4;
         let cache_new = matches!(owner, PlaneOwner::Layer(_))
@@ -3517,6 +3582,193 @@ impl PaintState {
             return Err(PaintRefusal::PlaneBudget { bytes: prospective });
         }
         Ok(true)
+    }
+
+    /// The pending sidecar's materialization (W-B4 lazy tile load): the
+    /// ONE budget checkpoint (the same cap + OOM scope as
+    /// [`Self::materialize_plane`]), decode from the sidecar, the size
+    /// check with the open path's skip rule, the whole-plane publish, and
+    /// the commit mark — all before the entry leaves the registry.
+    ///
+    /// Returns `Ok(true)` when the plane now exists with the sidecar's
+    /// pixels, `Ok(false)` when the sidecar was refused (unreadable,
+    /// undecodable, or size-mismatched — logged loudly, entry dropped,
+    /// NO plane created: the open path's skip rule at touch time, so a
+    /// torn sidecar never gates the wrong texels), or
+    /// `Err(PaintRefusal::PlaneBudget)` when the budget refuses — the
+    /// entry STAYS pending (§1.3: loud, retried on the next touch; never
+    /// silently empty).
+    fn materialize_pending_plane(
+        &mut self,
+        pending: PendingPlane,
+        owner: PlaneOwner,
+        tile: u16,
+        channel: &str,
+    ) -> Result<bool, PaintRefusal> {
+        let key = (owner, tile, channel.to_string());
+        let (width, height) = self.tile_channel_size(tile, channel);
+        let plane_len = width as u64 * height as u64 * 4;
+        let cache_new = !self.cache.contains_key(&(tile, channel.to_string()));
+        let prospective = self.plane_bytes() + plane_len + u64::from(cache_new) * plane_len;
+        if prospective > self.plane_hard_cap_bytes {
+            log::warn!(
+                "paint: {owner:?}/{tile}/{channel} stays pending — the plane budget refuses its materialization ({prospective} > {} bytes)",
+                self.plane_hard_cap_bytes
+            );
+            return Err(PaintRefusal::PlaneBudget { bytes: prospective });
+        }
+        // The decode + the open path's size-check skip rule. A decode or
+        // size refusal drops the entry: the artifact is permanently
+        // unusable (parity with the eager load's loud skip — the session
+        // never holds it, and the next save's manifest prunes the file).
+        let Some((png_width, png_height, rgba)) =
+            crate::persistence::decode_paint_png(&pending.sidecar)
+        else {
+            log::warn!(
+                "paint: {} decode failed; the pending {owner:?}/{tile}/{channel} drops (the open path's skip rule)",
+                pending.sidecar.display()
+            );
+            self.pending_sidecars.remove(&key);
+            return Ok(false);
+        };
+        if (png_width, png_height) != (width, height) {
+            log::warn!(
+                "paint: {owner:?}/{tile}/{channel} sidecar is {png_width}x{png_height}, want {width}x{height}; the pending plane drops (the open path's skip rule)"
+            );
+            self.pending_sidecars.remove(&key);
+            return Ok(false);
+        }
+        // The plane creation — the same shape as `materialize_plane`'s
+        // Layer arm (pending is Layer-only by construction): the thread,
+        // the cache thread born `Full`-dirty, the OOM scope.
+        let scope = umber_gpu::paint_thread::push_oom_scope(&self.device);
+        let thread = PaintThread::with_compositor(
+            self.device.clone(),
+            self.queue.clone(),
+            width,
+            height,
+            self.compositor.clone(),
+        );
+        self.planes.insert(
+            key.clone(),
+            Plane {
+                thread,
+                committed: None,
+            },
+        );
+        if cache_new {
+            self.cache.insert(
+                (tile, channel.to_string()),
+                PaintThread::with_compositor(
+                    self.device.clone(),
+                    self.queue.clone(),
+                    width,
+                    height,
+                    self.compositor.clone(),
+                ),
+            );
+        }
+        if umber_gpu::paint_thread::await_oom_scope(&self.device, scope) {
+            log::warn!(
+                "plane budget: wgpu reported OutOfMemory materializing {owner:?}/{tile}/{channel}"
+            );
+            return Err(PaintRefusal::PlaneBudget { bytes: prospective });
+        }
+        // The whole-plane write (the publish's `WriteRegion`), the cache
+        // dirt, and the revision bump — the publish path's contract, so
+        // the composite and the thumbnail cache see the new pixels.
+        if let Some(plane) = self.planes.get_mut(&key) {
+            let _ = plane.thread.publish(vec![PaintThreadCommand::WriteRegion {
+                x: 0,
+                y: 0,
+                width,
+                height,
+                rgba,
+            }]);
+        }
+        self.cache_dirty
+            .insert((tile, channel.to_string()), DirtyRegion::Full);
+        self.bump_revision(owner);
+        // The commit mark — over the sidecar's FILE bytes (the contract
+        // `mark_plane_committed` pins: a hash over file bytes, never
+        // pixels). A vanished file skips the mark loudly (the eager
+        // load's concurrent-delete rule).
+        match std::fs::read(&pending.sidecar) {
+            Ok(png) => self.mark_plane_committed(
+                owner,
+                tile,
+                channel,
+                pending.dir,
+                blake3::hash(&png),
+            ),
+            Err(e) => log::warn!(
+                "paint: {owner:?}/{tile}/{channel} sidecar {} vanished ({e:#}); commit mark skipped",
+                pending.sidecar.display()
+            ),
+        }
+        self.pending_sidecars.remove(&key);
+        Ok(true)
+    }
+
+    /// Registers a layer plane as pending (W-B4 lazy tile load): the
+    /// open path's lazy seam — the sidecar is provenance-recorded, never
+    /// decoded here. Only `PlaneOwner::Layer` planes register (Base stays
+    /// eager — its bytes feed the §6.3 dormancy arm at open); a
+    /// Base owner is a programming error and panics in debug builds.
+    pub fn register_pending_plane(
+        &mut self,
+        owner: PlaneOwner,
+        tile: u16,
+        channel: &str,
+        dir: PathBuf,
+        sidecar: PathBuf,
+    ) {
+        debug_assert!(
+            matches!(owner, PlaneOwner::Layer(_)),
+            "only layer planes register pending (Base stays eager)"
+        );
+        self.pending_sidecars.insert(
+            (owner, tile, channel.to_string()),
+            PendingPlane { dir, sidecar },
+        );
+    }
+
+    /// Whether `(owner, tile, channel)` holds a pending (registered,
+    /// undecoded) sidecar — the save census's streaming branch and the
+    /// tests read this. Pending ≠ retired: a pending plane has on-disk
+    /// bytes the session never loaded; a retired one is tombstoned CPU
+    /// memory.
+    pub fn is_plane_pending(&self, owner: PlaneOwner, tile: u16, channel: &str) -> bool {
+        self.pending_sidecars
+            .contains_key(&(owner, tile, channel.to_string()))
+    }
+
+    /// The pending sidecar's provenance, if the key is pending (the save
+    /// census's streaming branch reads the sidecar path from here — a
+    /// save-as streams from the OPEN dir's file, never from a target dir
+    /// that holds no sidecar yet).
+    pub fn pending_plane(
+        &self,
+        owner: PlaneOwner,
+        tile: u16,
+        channel: &str,
+    ) -> Option<PendingPlane> {
+        self.pending_sidecars
+            .get(&(owner, tile, channel.to_string()))
+            .cloned()
+    }
+
+    /// How many pending sidecars the registry holds (the load report's
+    /// `pending` count; the loader logs it beside "paint restored").
+    pub fn pending_sidecar_count(&self) -> usize {
+        self.pending_sidecars.len()
+    }
+
+    /// The pending sidecar keys, ascending (owned, like
+    /// [`Self::planes_present`]): the loader's open-time active-set
+    /// materialization walks this.
+    pub fn pending_plane_keys(&self) -> Vec<(PlaneOwner, u16, String)> {
+        self.pending_sidecars.keys().cloned().collect()
     }
 
     /// Resolves `(owner, tile, channel)`'s plane thread, mutably — the
@@ -3637,15 +3889,20 @@ impl PaintState {
             .insert((owner, tile, channel.to_string()), (dir, hash.into()));
     }
 
-    /// Every materialized plane key `(owner, tile, channel)`, Base
-    /// included (§1.1's save census — the save loop stages one sidecar
-    /// per materialized plane, and the version decision asks which
+    /// Every plane key `(owner, tile, channel)` — materialized AND
+    /// pending (W-B4), Base included (§1.1's save census — the save loop
+    /// stages one sidecar per plane, and the version decision asks which
     /// layer-owned planes exist). Base still lives in `targets` this
     /// stage (the additive-diff judgment call — it moves in stage 4),
     /// so the census walks BOTH stores: every tile's baseColor thread
     /// as `(Base, tile, "baseColor")`, every explicit channel thread
-    /// as `(Base, tile, channel)`, then every layer-owned plane.
-    /// Owned: callers iterate without a session borrow.
+    /// as `(Base, tile, channel)`, then every layer-owned plane, then
+    /// every PENDING sidecar key. The pending union is what keeps every
+    /// consumer's answer identical to today's eager load: dormancy
+    /// seeding sees the same `planed`/`has_planes`, the version decision
+    /// the same live-layer planes, the fill-layer gates the same owned
+    /// planes, and the save census stages a pending tile by streaming its
+    /// on-disk bytes. Owned: callers iterate without a session borrow.
     pub fn planes_present(&self) -> Vec<(PlaneOwner, u16, String)> {
         let mut keys: Vec<(PlaneOwner, u16, String)> = Vec::new();
         for (tile, targets) in &self.targets {
@@ -3663,6 +3920,15 @@ impl PaintState {
             }
         }
         keys.extend(self.planes.keys().cloned());
+        // W-B4: the pending registry unions in. A key that is BOTH
+        // materialized and pending cannot exist by construction
+        // (materialization and a live publish both drop the entry), but
+        // the dedup keeps the census honest if that ever changes.
+        for key in self.pending_sidecars.keys() {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
         keys
     }
 
@@ -3677,6 +3943,11 @@ impl PaintState {
     pub fn clear_layer_planes(&mut self) {
         self.planes.clear();
         self.plane_committed.clear();
+        // W-B4: the pending sidecar registry resets with the document —
+        // a pending entry never outlives it (invariant 1: the open path,
+        // the fresh-doc path and the agent session all clear here BEFORE
+        // loading, so every call site is covered untouched).
+        self.pending_sidecars.clear();
         self.cache.clear();
         self.cache_dirty.clear();
         self.retired.clear();
@@ -3709,6 +3980,12 @@ impl PaintState {
     pub fn note_removed_layers(&mut self, removed: &[(u64, bool)]) {
         for (id, is_paint) in removed {
             let owner = PlaneOwner::Layer(*id);
+            // W-B4: a removed layer's pending sidecars die with it — the
+            // plane was never decoded, so there is nothing to tombstone,
+            // and the registry must not outlive its document (invariant
+            // 1). This runs BEFORE the `keys.is_empty()` gate below: a
+            // pending plane has no materialized key to queue.
+            self.pending_sidecars.retain(|(own, _, _), _| *own != owner);
             let keys: Vec<(u16, String)> = self
                 .planes
                 .keys()
@@ -3975,8 +4252,11 @@ impl PaintState {
     /// texels as a CPU image. Drains the plane's queue first (the
     /// `read_target` precedent), then the blocking full-plane readback.
     /// `None` (logged) when the plane was never materialized, or when the
-    /// drain or the readback fails. Reads never materialize: a layer that
-    /// was never written holds no planes, and reading it stays `None`.
+    /// drain or the readback fails. A NEVER-WRITTEN layer holds no planes
+    /// and reading it stays `None` — with one W-B4 exception: a PENDING
+    /// sidecar (registered at open, never decoded) materializes from its
+    /// on-disk bytes on this first read, so a loaded-but-untouched plane
+    /// reads its exact pixels, never `None`.
     pub fn read_plane(
         &mut self,
         owner: PlaneOwner,
@@ -3985,6 +4265,24 @@ impl PaintState {
     ) -> Option<RgbaBuffer> {
         if matches!(owner, PlaneOwner::Base) {
             return self.read_target(tile, channel);
+        }
+        // W-B4 lazy tile load: first touch materializes a pending plane
+        // (decode → size-check → publish → commit-hash → drop pending)
+        // BEFORE the retired tombstone path — pending ≠ retired. A
+        // budget refusal leaves it pending (loud, §1.3) and the read
+        // returns `None` until the next touch retries; a refused sidecar
+        // (decode/size) dropped its entry and falls through to `None`
+        // like any never-materialized plane.
+        if self
+            .pending_sidecars
+            .contains_key(&(owner, tile, channel.to_string()))
+        {
+            if let Err(refusal) = self.materialize_plane(owner, tile, channel) {
+                log::warn!(
+                    "plane: {owner:?}/{tile}/{channel} read refused while pending ({refusal:?}); stays pending"
+                );
+                return None;
+            }
         }
         let device = self.device.clone();
         let queue = self.queue.clone();
@@ -4091,6 +4389,14 @@ impl PaintState {
             );
             return Ok(());
         }
+        // W-B4: a pending key published to drops its pending entry — the
+        // live publish wins; the sidecar's bytes are stale relative to
+        // the session (criterion 6: the fill/stroke/publish path owns
+        // this drop, together with `materialize_plane`). A TORN upload
+        // above returns before this: a refused publish never drops the
+        // entry (the plane retries on the next touch).
+        self.pending_sidecars
+            .remove(&(owner, tile, channel.to_string()));
         self.materialize_plane(owner, tile, channel)?;
         match owner {
             PlaneOwner::Base => {
