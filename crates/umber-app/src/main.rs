@@ -3038,6 +3038,31 @@ impl UmberApp {
                                 ui.checkbox(&mut p.nav_wheel_invert, &invert);
                             }
                         }
+                        {
+                            // wave-2 absorption N8: which drag axis drives
+                            // the drag-zoom gesture (TC v0.7.4 `6d249b13`).
+                            let axis = tr("prefs.nav-zoom-axis");
+                            if preferences::row_matches(&q, &axis)
+                                || preferences::row_matches(&q, &navigation)
+                            {
+                                ui.label(&axis);
+                                ui.horizontal(|ui| {
+                                    for (a, key) in [
+                                        (preferences::ZoomAxis::Both, "prefs.nav-zoom-both"),
+                                        (
+                                            preferences::ZoomAxis::Vertical,
+                                            "prefs.nav-zoom-vertical",
+                                        ),
+                                        (
+                                            preferences::ZoomAxis::Horizontal,
+                                            "prefs.nav-zoom-horizontal",
+                                        ),
+                                    ] {
+                                        ui.selectable_value(&mut p.nav_zoom_axis, a, tr(key));
+                                    }
+                                });
+                            }
+                        }
                         if std::env::var("UMBER_NAV").is_ok() {
                             ui.label(
                                 egui::RichText::new(tr("prefs.nav-env-override"))
@@ -3075,6 +3100,7 @@ impl UmberApp {
             self.state
                 .viewport
                 .set_wheel_invert(self.prefs.nav_wheel_invert);
+            self.state.viewport.set_zoom_axis(self.prefs.nav_zoom_axis);
         }
         // The style sync: only what differs is written (photocraft #10).
         let style = ctx.global_style();
@@ -3651,6 +3677,7 @@ impl UmberApp {
         self.state
             .viewport
             .set_wheel_invert(self.prefs.nav_wheel_invert);
+        self.state.viewport.set_zoom_axis(self.prefs.nav_zoom_axis);
     }
 
     /// File > Load Environment…: file dialog → decode → convolve →
@@ -6651,6 +6678,7 @@ impl eframe::App for UmberApp {
                     self.state
                         .viewport
                         .set_wheel_invert(self.prefs.nav_wheel_invert);
+                    self.state.viewport.set_zoom_axis(self.prefs.nav_zoom_axis);
                 }
             }
         }

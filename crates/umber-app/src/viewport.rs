@@ -364,6 +364,18 @@ fn cursor_ndc(rect: egui::Rect, pos: egui::Pos2) -> egui::Vec2 {
 /// the distance: 200 px of drag ≈ the wheel's 8 % notch, twenty times over.
 const ZOOM_DRAG_SENSITIVITY: f32 = 0.004;
 
+/// The drag-zoom dolly delta for an axis (wave-2 absorption N8, TC
+/// v0.7.4 `6d249b13` "Choose whether a vertical or horizontal drag
+/// zooms"). `Both` keeps the pre-N8 combined behaviour byte-identical.
+/// A pure seam so the axis contract is testable without a live drag.
+fn zoom_axis_delta(axis: crate::preferences::ZoomAxis, delta: egui::Vec2) -> f32 {
+    match axis {
+        crate::preferences::ZoomAxis::Both => delta.x + delta.y,
+        crate::preferences::ZoomAxis::Vertical => delta.y,
+        crate::preferences::ZoomAxis::Horizontal => delta.x,
+    }
+}
+
 /// An eyedropper sample (C1 worklist #10): the display-chain sRGBA bytes
 /// the viewport read from the paint target at the clicked UV, one per Pick
 /// click. The texel is linear RGBA8; the sample runs it through
@@ -516,6 +528,9 @@ pub struct Viewport {
     nav: crate::navigation::NavPreset,
     /// Wheel-zoom inversion (Preferences ▸ Navigation).
     wheel_invert: bool,
+    /// The drag-zoom axis (Preferences ▸ Navigation, wave-2 absorption
+    /// N8): which drag axis drives the drag-zoom gesture.
+    zoom_axis: crate::preferences::ZoomAxis,
     /// The nav drag button cancelled by a held RMB (Painter's
     /// right-click-cancels), cleared when that button is released.
     nav_cancel: Option<PointerButton>,
@@ -2216,6 +2231,18 @@ impl Viewport {
         self.wheel_invert = invert;
     }
 
+    /// Sets the drag-zoom axis (Preferences ▸ Navigation, wave-2
+    /// absorption N8): which drag axis drives the drag-zoom gesture.
+    pub fn set_zoom_axis(&mut self, axis: crate::preferences::ZoomAxis) {
+        self.zoom_axis = axis;
+    }
+
+    /// The drag-zoom axis in force (the [`Self::set_zoom_axis`] read-back;
+    /// the settings pin and the nav tests read it).
+    pub fn zoom_axis(&self) -> crate::preferences::ZoomAxis {
+        self.zoom_axis
+    }
+
     /// F-frame: fits the camera on the loaded mesh's bounds
     /// (g1-nav-presets' open item; the engine half is
     /// [`OrbitCamera::frame`]). No mesh, no move.
@@ -2510,9 +2537,12 @@ impl Viewport {
                     .camera
                     .pan(-delta.x * PAN_SENSITIVITY, delta.y * PAN_SENSITIVITY),
                 // Drag right / down dollies in (Painter's Alt+RMB feel).
+                // The axis preference (wave-2 absorption N8) picks which
+                // drag axis drives the dolly; `Both` is byte-identical to
+                // the pre-N8 combined behaviour.
                 crate::navigation::CameraOp::Zoom => self
                     .camera
-                    .zoom((delta.x + delta.y) * ZOOM_DRAG_SENSITIVITY),
+                    .zoom(zoom_axis_delta(self.zoom_axis, delta) * ZOOM_DRAG_SENSITIVITY),
             }
         }
 
@@ -3197,6 +3227,45 @@ fn solo_channel_label(channel: SoloChannel) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// wave-2 absorption N8: the drag-zoom axis picks which drag axis
+    /// drives the dolly. `Both` is the pre-N8 combined behaviour; a
+    /// single-axis drag matches `Both` when the other axis is zero.
+    #[test]
+    fn zoom_axis_delta_picks_the_drag_axis() {
+        use crate::preferences::ZoomAxis;
+        let d = egui::vec2(3.0, 4.0);
+        // Both: the combined pre-N8 behaviour.
+        assert_eq!(zoom_axis_delta(ZoomAxis::Both, d), 7.0);
+        // Vertical: only delta.y. Horizontal: only delta.x.
+        assert_eq!(zoom_axis_delta(ZoomAxis::Vertical, d), 4.0);
+        assert_eq!(zoom_axis_delta(ZoomAxis::Horizontal, d), 3.0);
+        // A single-axis drag equals Both when the other axis is zero, so
+        // the default path is unchanged for axis-aligned drags.
+        let vy = egui::vec2(0.0, 4.0);
+        assert_eq!(
+            zoom_axis_delta(ZoomAxis::Both, vy),
+            zoom_axis_delta(ZoomAxis::Vertical, vy)
+        );
+        let hx = egui::vec2(3.0, 0.0);
+        assert_eq!(
+            zoom_axis_delta(ZoomAxis::Both, hx),
+            zoom_axis_delta(ZoomAxis::Horizontal, hx)
+        );
+    }
+
+    /// wave-2 absorption N8: the viewport stores the axis it is given
+    /// (the settings wiring reads this back); the default is Both.
+    #[test]
+    fn viewport_stores_the_zoom_axis() {
+        use crate::preferences::ZoomAxis;
+        let mut vp = head_on_viewport();
+        assert_eq!(vp.zoom_axis(), ZoomAxis::Both, "default is Both");
+        vp.set_zoom_axis(ZoomAxis::Horizontal);
+        assert_eq!(vp.zoom_axis(), ZoomAxis::Horizontal);
+        vp.set_zoom_axis(ZoomAxis::Vertical);
+        assert_eq!(vp.zoom_axis(), ZoomAxis::Vertical);
+    }
 
     /// A viewport staring straight down -z at the origin (yaw = pitch = 0
     /// puts the eye on +z looking at the target), for the picking tests.

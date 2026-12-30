@@ -110,6 +110,42 @@ impl HitZoneName {
     }
 }
 
+/// The drag-zoom axis (wave-2 absorption N8, TC v0.7.4 `6d249b13`
+/// "Choose whether a vertical or horizontal drag zooms"): which drag axis
+/// drives the drag-zoom gesture. A persisted string enum, the
+/// [`HitZoneName`] pattern, so `preferences.rs` never leaks the consumer's
+/// types and hand edits read the same in both catalogs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZoomAxis {
+    /// Both axes combined (the pre-N8 behaviour): `delta.x + delta.y`.
+    #[default]
+    Both,
+    /// Only the vertical drag (`delta.y`).
+    Vertical,
+    /// Only the horizontal drag (`delta.x`).
+    Horizontal,
+}
+
+impl ZoomAxis {
+    /// The persisted token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ZoomAxis::Both => "both",
+            ZoomAxis::Vertical => "vertical",
+            ZoomAxis::Horizontal => "horizontal",
+        }
+    }
+
+    /// Lenient parse (unknown tokens keep the default: [`Self::Both`]).
+    pub fn from_str(text: &str) -> Self {
+        match text.trim() {
+            "vertical" => ZoomAxis::Vertical,
+            "horizontal" => ZoomAxis::Horizontal,
+            _ => ZoomAxis::Both,
+        }
+    }
+}
+
 /// The user's preferences.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Preferences {
@@ -150,6 +186,9 @@ pub struct Preferences {
     pub nav: NavPreset,
     /// Wheel zoom inverted (wheel up zooms out).
     pub nav_wheel_invert: bool,
+    /// The drag-zoom axis (wave-2 absorption N8): which drag axis drives
+    /// the drag-zoom gesture. `Both` is the default (the combined behaviour).
+    pub nav_zoom_axis: ZoomAxis,
     /// The user's keymap delta over the default bindings (the `keymap_v2=`
     /// id-keyed v2 line, with the legacy `keymap=` line as fallback; see
     /// the module docs).
@@ -175,6 +214,7 @@ impl Default for Preferences {
             accent: umber_gui::Accent::Ember,
             nav: NavPreset::default(),
             nav_wheel_invert: false,
+            nav_zoom_axis: ZoomAxis::default(),
             keymap_overrides: Overrides::default(),
             prop_keymap: actions::PropKeymap::default(),
         }
@@ -201,7 +241,7 @@ impl Preferences {
             serde_json::to_string(&bindings_v2::serialize_overrides_v2(&self.keymap_overrides))
                 .unwrap_or_else(|_| "{}".to_string());
         format!(
-            "ui_scale={}\nui_scale_auto={}\nui_scale_default={}\nsplitter_hit_zone={}\ntooltips={}\nreduce_motion={}\nkey_hints={}\nshow_fps={}\nbrush_shelf={}\ntheme={}\naccent={}\nnav={}\nnav_wheel_invert={}\nkeymap={}\nkeymap_v2={}\nprop_keymap={}\n",
+            "ui_scale={}\nui_scale_auto={}\nui_scale_default={}\nsplitter_hit_zone={}\ntooltips={}\nreduce_motion={}\nkey_hints={}\nshow_fps={}\nbrush_shelf={}\ntheme={}\naccent={}\nnav={}\nnav_wheel_invert={}\nnav_zoom_axis={}\nkeymap={}\nkeymap_v2={}\nprop_keymap={}\n",
             self.ui_scale,
             self.ui_scale_auto,
             self.ui_scale_default,
@@ -215,6 +255,7 @@ impl Preferences {
             self.accent.name(),
             nav_name(self.nav),
             self.nav_wheel_invert,
+            self.nav_zoom_axis.as_str(),
             self.keymap_overrides.serialize(),
             keymap_v2,
             self.prop_keymap.serialize()
@@ -277,6 +318,7 @@ impl Preferences {
                 }
                 "nav" => p.nav = NavPreset::from_name(v).unwrap_or(p.nav),
                 "nav_wheel_invert" => p.nav_wheel_invert = bool_of(v).unwrap_or(p.nav_wheel_invert),
+                "nav_zoom_axis" => p.nav_zoom_axis = ZoomAxis::from_str(v),
                 "keymap" => keymap_v1_line = Some(v),
                 "keymap_v2" => keymap_v2_line = Some(v),
                 "prop_keymap" => p.prop_keymap = actions::PropKeymap::parse(v),
@@ -952,9 +994,36 @@ mod tests {
             keymap_overrides: actions::blender_overrides(),
             prop_keymap: actions::PropKeymap::default(),
             nav_wheel_invert: false,
+            nav_zoom_axis: ZoomAxis::Both,
         };
         assert_eq!(Preferences::parse(&p.serialize()), p);
         assert_eq!(Preferences::parse(""), Preferences::default());
+    }
+
+    /// wave-2 absorption N8: the drag-zoom axis round-trips through the
+    /// persisted token; an absent or junk line reads as Both (the default).
+    #[test]
+    fn zoom_axis_round_trips_and_is_lenient() {
+        assert_eq!(Preferences::default().nav_zoom_axis, ZoomAxis::Both);
+        assert_eq!(Preferences::parse("").nav_zoom_axis, ZoomAxis::Both);
+        assert_eq!(
+            Preferences::parse("nav_zoom_axis=bogus\n").nav_zoom_axis,
+            ZoomAxis::Both
+        );
+        for axis in [ZoomAxis::Both, ZoomAxis::Vertical, ZoomAxis::Horizontal] {
+            let p = Preferences {
+                nav_zoom_axis: axis,
+                ..Default::default()
+            };
+            assert_eq!(Preferences::parse(&p.serialize()).nav_zoom_axis, axis);
+        }
+        assert_eq!(ZoomAxis::Both.as_str(), "both");
+        assert_eq!(ZoomAxis::Vertical.as_str(), "vertical");
+        assert_eq!(ZoomAxis::Horizontal.as_str(), "horizontal");
+        assert_eq!(ZoomAxis::from_str("vertical"), ZoomAxis::Vertical);
+        assert_eq!(ZoomAxis::from_str("horizontal"), ZoomAxis::Horizontal);
+        assert_eq!(ZoomAxis::from_str("both"), ZoomAxis::Both);
+        assert_eq!(ZoomAxis::from_str(" junk "), ZoomAxis::Both);
     }
 
     /// U4: every theme value round-trips, follow-os included; junk keeps

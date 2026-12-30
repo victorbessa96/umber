@@ -1104,6 +1104,10 @@ prefs =
     .nav-umber = Umber clássico
     .nav-blender = Blender (botão do meio)
     .nav-wheel-invert = Inverter zoom da roda (cima = afastar)
+    .nav-zoom-axis = Eixo do zoom por arraste
+    .nav-zoom-both = Ambos os eixos
+    .nav-zoom-vertical = Vertical
+    .nav-zoom-horizontal = Horizontal
     .nav-env-override = UMBER_NAV está definido: ele substitui esta escolha nesta execução.
     .section-keymap = Atalhos de teclado
     .keymap-preset = Predefinição
