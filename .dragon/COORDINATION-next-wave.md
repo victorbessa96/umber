@@ -2,6 +2,23 @@
 
 ## CURRENT STATE (rewrite this block on every claim or landing)
 
+**Updated 2026-12-30:** TextureCraft wave-2 absorption program open (Bessa:
+"absorb all the updates and advantages from Texturecraft, be complete and
+in-depth"). Spine `docs/loop/briefs/2026-12-30-texturecraft-v074-absorption.md`
+(`a2864aff`): 22 candidates triaged from TC v0.7.4 (`a9bcffc`) + nightlies
+through `d81788b` into waves F/G/H; the 12-15 program's parity tail + waves
+B–E carry over unchanged. **F1 drag-zoom axis LANDED + ORIGIN-VERIFIED**
+(`6962a115` code + `e1d05b55` docs; origin/master = `e1d05b55`; queue row
+665): `Preferences::nav_zoom_axis` (`ZoomAxis::{Both,Vertical,Horizontal}`,
+default `Both` = the byte-identical pre-kill `delta.x + delta.y` dolly), the
+`zoom_axis_delta` seam in the `CameraOp::Zoom` branch, and the Settings ▸
+Navigation axis row (en-US + pt-BR parity). Battery green: clippy `-D
+warnings` clean, umber-app 326 lib + 961 bin + integration targets, 0 failed,
+scorecard 3,405→3,408. NEXT: F2 bake-set multi-select + unit preservation,
+F5 autosave multi-copy recovery, G1 glTF secondary-UV fidelity (design brief
+owed — adds a field to the core `MeshData` type). Dogfood lane still paused
+(step 4 GUI-paint env-blocked); centralhost offline (Bessa-side).
+
 **Updated 2026-11-29:** pt-BR visibility implementation `cd9dac29` is committed and pushed to origin/master. Real-font RED `[[209.0 50.0] - [264.3 68.0]]` is now GREEN with Inverter wrapped fully onto the next line. Rendered real-font after-OCR shows full `Mostrar todos`, `Ocultar todos`, and `Inverter`. Full app 944/944 plus every integration target zero failures, strict app clippy clean, scorecard 3,376. Independent review `deleg_48120f1e` returned SHIP with zero findings. Targeted CI `46336472702` completed SUCCESS on Ubuntu and Windows; the new regression executed and passed on each platform. Final CI-evidence docs and origin read-back are the only remaining closeout steps. WinInk, desktop/pen checks, sampled-4K hardware measurement, rendering upgrades, and product decisions remain gated.
 
 
