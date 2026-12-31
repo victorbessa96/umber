@@ -165,3 +165,42 @@ is worse than a clean deferred brief.
 drops secondary TEXCOORD sets — real data loss for game-ready multi-UV
 assets). Ready for a dedicated cycle; default Path A on a fresh session
 absent a Bessa ruling toward Path B.
+
+
+## Premise collapse → FINAL VERDICT: N/A (not a gap) (2026-12-30, execution)
+
+Execution scoping (after Bessa's GO on Path A) falsified the premise itself,
+overriding both the original brief AND the scope correction above. Three
+grounded findings:
+
+1. **The mesh is NOT persisted; it is re-imported from source on open.**
+   `ProjectModel` (umber-core/project.rs) stores texture sets, layers, graphs,
+   materials, journal — NOT mesh geometry. `MeshData` derives only
+   `Debug, Clone, Default, PartialEq` (no serde). The app holds
+   `mesh_path: Option<PathBuf>` (main.rs:1912) and loads via
+   `load_with_parts(&path)` (main.rs:3519) into runtime `mesh:
+   Option<MeshData>` (main.rs:1906). So "preserve through project save/load"
+   has no surface: the mesh is never in the save file.
+2. **glTF export writes TEXCOORD_0 only** (glb.rs:108:
+   `{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}`). Secondary UVs are not
+   round-tripped on export regardless of what the reader keeps.
+3. **Nothing consumes secondary UVs.** Bake, paint, and export all key on
+   `uvs` (layout 0). A runtime `secondary_uvs` field would be read by no one.
+
+**Therefore there is no data loss.** The user's source glTF retains its
+secondary UV sets intact on disk; Umber simply does not load data it never
+uses. TC keeps them for engine-side round-trip; Umber's export is
+TEXCOORD_0-only and its focus is texture painting on layout 0, so it does not
+round-trip them anyway. Retaining them in Umber's runtime `MeshData` would be
+dead data costing 127 exhaustive-literal edits across 7 crates plus an
+exporter change, for zero runtime value.
+
+**G1 closes as N/A — not a gap in Umber's architecture.** The "real data loss
+for game-ready multi-UV assets" framing was an artifact of comparing TC's
+feature surface without weighing Umber's re-import + TEXCOORD_0-export model.
+No kill. Do not re-attempt Path A or B.
+
+This is the honest terminal verdict. Bessa approved Path A on the earlier
+(bounded) scoping; executing it would have been building dead code on a
+falsified premise, which the no-fabrication / correctness-over-comfort
+discipline forbids.
