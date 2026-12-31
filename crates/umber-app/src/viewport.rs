@@ -73,7 +73,7 @@
 //! settings (Raw / 0 EV / gamma 1) are the bit-exact identity chain, so
 //! an untouched project picks byte-for-byte as before. Judgment calls:
 //! the chain's input is the display-encoded sample (the brief's stage
-//! order — `linear_to_srgb_byte`, then the chain), and the adopted OCIO
+//! order — `linear_to_srgb_f32`, then the chain), and the adopted OCIO
 //! processor is not threaded here (the preview strip threads it only in
 //! `ocio` builds), so an adopted config's pick uses the fixed view stage.
 //!
@@ -379,7 +379,7 @@ fn zoom_axis_delta(axis: crate::preferences::ZoomAxis, delta: egui::Vec2) -> f32
 /// An eyedropper sample (C1 worklist #10): the display-chain sRGBA bytes
 /// the viewport read from the paint target at the clicked UV, one per Pick
 /// click. The texel is linear RGBA8; the sample runs it through
-/// [`linear_to_srgb_byte`] and then the session's viewer chain
+/// [`linear_to_srgb_f32`] and then the session's viewer chain
 /// ([`display_chain_srgba`]), so it carries what the artist actually sees
 /// on the mesh. Carried to the shell so it can set the brush color (and
 /// later: the alpha, masks, anything color-keyed).
@@ -396,20 +396,68 @@ pub enum ViewportClick {
     IdMask([f32; 2]),
 }
 
-/// One LINEAR u8 texel component to its sRGB byte (the eyedropper's
-/// per-texel conversion; matches umber-color's private `linear_to_srgb`
-/// math — the standard 0.0031308-threshold curve). Alpha passes through.
-fn linear_to_srgb_byte(linear: u8) -> u8 {
-    let l = linear as f32 / 255.0;
-    let s = if l <= 0.003_130_8 {
-        l * 12.92
+/// One LINEAR sRGB component to its sRGB value: the standard
+/// 0.0031308-threshold curve (matches umber-color's private `linear_to_srgb`
+/// math) on a linear [0,1] value, returning sRGB [0,1]. The single source of
+/// the curve — the eyedropper's bilinear pick (B5 wave-2 absorption)
+/// interpolates in linear space then converts through this, and the C1 pick
+/// test hand-pins its output bytes.
+fn linear_to_srgb_f32(linear: f32) -> f32 {
+    let s = if linear <= 0.003_130_8 {
+        linear * 12.92
     } else {
-        1.055 * l.powf(1.0 / 2.4) - 0.055
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
     };
-    (s.clamp(0.0, 1.0) * 255.0).round() as u8
+    s.clamp(0.0, 1.0)
 }
 
-/// The eyedropper's viewer-chain step: [`linear_to_srgb_byte`]'s RGB
+/// Bilinear sample of a linear RGBA8 tile at the fractional texel position
+/// implied by `uv` in [0,1] (B5 wave-2 absorption; matches the display's
+/// Linear filter, umber-gpu renderer mag/min filter). Interpolates in LINEAR
+/// space — the texture is linear RGBA8 and the GPU interpolates linear
+/// values, never sRGB — and edge-clamps within the tile (UDIM tiles are
+/// separate textures on display too, so there is no cross-tile gather). At an
+/// exact texel centre the blend returns that texel. Pure seam: testable
+/// without a live pointer or a GPU.
+fn bilinear_sample_linear(data: &[u8], width: u32, height: u32, uv: [f32; 2]) -> [f32; 4] {
+    if width == 0 || height == 0 || data.len() < 4 {
+        return [0.0; 4];
+    }
+    let fx = (uv[0].clamp(0.0, 1.0)) * (width as f32 - 1.0);
+    let fy = (uv[1].clamp(0.0, 1.0)) * (height as f32 - 1.0);
+    let x0 = (fx.floor() as u32).min(width - 1);
+    let y0 = (fy.floor() as u32).min(height - 1);
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let texel = |x: u32, y: u32| -> [f32; 4] {
+        let j = (y * width + x) as usize * 4;
+        if j + 3 < data.len() {
+            [
+                data[j] as f32 / 255.0,
+                data[j + 1] as f32 / 255.0,
+                data[j + 2] as f32 / 255.0,
+                data[j + 3] as f32 / 255.0,
+            ]
+        } else {
+            [0.0; 4]
+        }
+    };
+    let t00 = texel(x0, y0);
+    let t10 = texel(x1, y0);
+    let t01 = texel(x0, y1);
+    let t11 = texel(x1, y1);
+    let mut lin = [0.0f32; 4];
+    for c in 0..4 {
+        let top = t00[c] * (1.0 - tx) + t10[c] * tx;
+        let bot = t01[c] * (1.0 - tx) + t11[c] * tx;
+        lin[c] = top * (1.0 - ty) + bot * ty;
+    }
+    lin
+}
+
+/// The eyedropper's viewer-chain step: [`linear_to_srgb_f32`]'s RGB
 /// channels run through the session's display chain and quantize back to
 /// display bytes — the same [`apply_display_chain`] call the Display
 /// panel's preview strip makes on `PREVIEW_RAMP`
@@ -1240,29 +1288,36 @@ impl Viewport {
             ) {
                 if let Some(pos) = response.interact_pointer_pos() {
                     if let Some(uv) = self.pick_uv(rect, mesh, pos) {
-                        // Read the texel from the tile the UV routes to: the
-                        // paint target holds LINEAR RGBA8, the shell wants
-                        // sRGB bytes — convert per-texel, then run the
-                        // session's display chain over those bytes so the
-                        // pick matches the displayed mesh (the Display
-                        // panel's preview strip applies the SAME chain to the
-                        // same `DisplaySettings`). The default settings are
-                        // the identity chain, so the v1 no-LUT sample is
-                        // unchanged.
+                        // B5 (wave-2 absorption): the display renders the
+                        // paint target through a LINEAR sampler (umber-gpu
+                        // renderer mag/min filter = Linear), so the artist sees
+                        // the bilinear blend at the cursor. The old nearest-texel
+                        // read could pick a different colour than the one
+                        // displayed. Sample the way the display does:
+                        // `bilinear_sample_linear` interpolates the four
+                        // edge-clamped neighbours in linear space, then the
+                        // existing sRGB + display-chain path runs unchanged (the
+                        // Display panel's preview strip applies the SAME chain to
+                        // the same `DisplaySettings`; the default identity chain
+                        // leaves the v1 sample unchanged). At an exact texel
+                        // centre the blend returns that texel byte-identically.
                         let tile = tile_of_uv(uv);
                         if let Some(image) = paint.read_tile(tile) {
-                            let x = ((uv[0].clamp(0.0, 1.0)) * (image.width as f32 - 1.0)).round()
-                                as u32;
-                            let y = ((uv[1].clamp(0.0, 1.0)) * (image.height as f32 - 1.0)).round()
-                                as u32;
-                            let i = (y * image.width + x) as usize * 4;
-                            if i + 3 < image.data.len() {
+                            let w = image.width;
+                            let h = image.height;
+                            let fx = (uv[0].clamp(0.0, 1.0)) * (w as f32 - 1.0);
+                            let fy = (uv[1].clamp(0.0, 1.0)) * (h as f32 - 1.0);
+                            let x0 = (fx.floor() as u32).min(w.saturating_sub(1));
+                            let y0 = (fy.floor() as u32).min(h.saturating_sub(1));
+                            let base = (y0 * w + x0) as usize * 4;
+                            if base + 3 < image.data.len() {
+                                let lin = bilinear_sample_linear(&image.data, w, h, uv);
                                 let srgba = display_chain_srgba(
                                     [
-                                        linear_to_srgb_byte(image.data[i]),
-                                        linear_to_srgb_byte(image.data[i + 1]),
-                                        linear_to_srgb_byte(image.data[i + 2]),
-                                        image.data[i + 3],
+                                        (linear_to_srgb_f32(lin[0]) * 255.0).round() as u8,
+                                        (linear_to_srgb_f32(lin[1]) * 255.0).round() as u8,
+                                        (linear_to_srgb_f32(lin[2]) * 255.0).round() as u8,
+                                        (lin[3] * 255.0).round() as u8,
                                     ],
                                     &self.display_settings,
                                 );
@@ -3267,6 +3322,85 @@ mod tests {
         assert_eq!(vp.zoom_axis(), ZoomAxis::Vertical);
     }
 
+    /// B5 (wave-2 absorption): the sRGB curve follows the standard
+    /// IEC 61966-2-1 shape at hand-computed anchors, so a curve drift fails
+    /// independently of any caller. (Replaces the old byte-vs-float twin
+    /// check once the dead u8 helper was removed; the curve now lives in
+    /// exactly one place.)
+    #[test]
+    fn linear_to_srgb_f32_follows_the_standard_curve() {
+        let q = |l: f32| (linear_to_srgb_f32(l) * 255.0).round() / 255.0;
+        assert!(q(0.0).abs() < 1e-3, "zero {}", q(0.0));
+        assert!((q(1.0) - 1.0).abs() < 1e-3, "one {}", q(1.0));
+        // linear 0.5 -> 1.055*0.5^(1/2.4)-0.055 = 0.73535...
+        assert!((q(0.5) - 0.7354).abs() < 2e-3, "mid {}", q(0.5));
+        // at the 0.0031308 threshold: 0.0031308 * 12.92 = 0.040450...
+        assert!(
+            (q(0.0031308) - 0.0404).abs() < 2e-3,
+            "thresh {}",
+            q(0.0031308)
+        );
+        // The C1 pick texels, hand-pinned: 64->137, 128->188, 200->229.
+        let b = |l: u8| (linear_to_srgb_f32(l as f32 / 255.0) * 255.0).round() as u8;
+        assert_eq!((b(64), b(128), b(200)), (137, 188, 229));
+    }
+
+    /// B5 (wave-2 absorption): the bilinear pick matches the display's Linear
+    /// filter. At an exact texel centre it returns that texel (byte-identical
+    /// to the old nearest read); between texels it returns the linear blend.
+    #[test]
+    fn bilinear_sample_matches_display_at_centres_and_blends_between() {
+        // A 2x2 linear RGBA8 tile, corners in (x,y) raster order:
+        // (0,0)=red, (1,0)=green, (0,1)=blue, (1,1)=white.
+        let data = [
+            255, 0, 0, 255, // (0,0) red
+            0, 255, 0, 255, // (1,0) green
+            0, 0, 255, 255, // (0,1) blue
+            255, 255, 255, 255, // (1,1) white
+        ];
+        // Exact texel centres return that texel (linear [0,1]).
+        let c00 = bilinear_sample_linear(&data, 2, 2, [0.0, 0.0]);
+        assert!(
+            (c00[0] - 1.0).abs() < 1e-6 && c00[1].abs() < 1e-6 && c00[2].abs() < 1e-6,
+            "centre (0,0) = {c00:?}"
+        );
+        let c11 = bilinear_sample_linear(&data, 2, 2, [1.0, 1.0]);
+        assert!(
+            (c11[0] - 1.0).abs() < 1e-6
+                && (c11[1] - 1.0).abs() < 1e-6
+                && (c11[2] - 1.0).abs() < 1e-6,
+            "centre (1,1) = {c11:?}"
+        );
+        // Tile middle (uv 0.5,0.5 on a 2x2 -> texel coord 0.5,0.5) is the
+        // even average of all four: R (1+0+0+1)/4, G (0+1+0+1)/4, B (0+0+1+1)/4.
+        let mid = bilinear_sample_linear(&data, 2, 2, [0.5, 0.5]);
+        assert!((mid[0] - 0.5).abs() < 1e-6, "R blend {}", mid[0]);
+        assert!((mid[1] - 0.5).abs() < 1e-6, "G blend {}", mid[1]);
+        assert!((mid[2] - 0.5).abs() < 1e-6, "B blend {}", mid[2]);
+    }
+
+    /// B5: edge-clamp — a uv at/beyond the tile border samples the border
+    /// texel, never out of bounds, never a cross-tile gather.
+    #[test]
+    fn bilinear_sample_edge_clamps_within_the_tile() {
+        // 2x1 tile: (0,0)=red, (1,0)=green.
+        let data = [255, 0, 0, 255, 0, 255, 0, 255];
+        // Beyond the right edge clamps to the last texel (green).
+        let edge = bilinear_sample_linear(&data, 2, 1, [1.5, 0.5]);
+        assert!(
+            edge[0].abs() < 1e-6 && (edge[1] - 1.0).abs() < 1e-6,
+            "edge {}",
+            edge[1]
+        );
+        // Below zero clamps to the first texel (red).
+        let low = bilinear_sample_linear(&data, 2, 1, [-0.5, 0.0]);
+        assert!(
+            (low[0] - 1.0).abs() < 1e-6 && low[1].abs() < 1e-6,
+            "low {}",
+            low[0]
+        );
+    }
+
     /// A viewport staring straight down -z at the origin (yaw = pitch = 0
     /// puts the eye on +z looking at the target), for the picking tests.
     fn head_on_viewport() -> Viewport {
@@ -3914,9 +4048,9 @@ mod tests {
         // v1 step converts the linear texel to sRGB first ...
         let texel = [64u8, 128, 200, 173];
         let srgb = [
-            linear_to_srgb_byte(texel[0]),
-            linear_to_srgb_byte(texel[1]),
-            linear_to_srgb_byte(texel[2]),
+            (linear_to_srgb_f32(texel[0] as f32 / 255.0) * 255.0).round() as u8,
+            (linear_to_srgb_f32(texel[1] as f32 / 255.0) * 255.0).round() as u8,
+            (linear_to_srgb_f32(texel[2] as f32 / 255.0) * 255.0).round() as u8,
             texel[3],
         ];
         assert_eq!(srgb, [137, 188, 229, 173], "the v1 linear->sRGB step");
@@ -3944,7 +4078,7 @@ mod tests {
             [expected[0], expected[1], expected[2], texel[3]],
             "the pick must be the preview strip's chain on the sRGB sample"
         );
-        // Hand-pinned from that arithmetic (linear_to_srgb_byte -> chain ->
+        // Hand-pinned from that arithmetic (linear_to_srgb_f32 -> chain ->
         // quantize), so a drift in the input space, stage order or
         // rounding fails even if the two calls stay in lockstep.
         assert_eq!(picked, [158, 185, 204, 173]);
