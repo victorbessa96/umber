@@ -114,3 +114,54 @@ No new dependencies.
 (file:line anchors), the battery verdict (exact test counts), which of the 42
 construction sites needed fixing, an UNVERIFIED list, deviations with
 rationale, and owed follow-ups. Gates-not-run declared if any.
+
+## Scope correction (2026-12-30, execution scoping — OVERRIDES the "bounded" framing above)
+
+Execution scoping proved the "bounded additive kill" framing above WRONG on
+two counts.
+
+1. **The MeshData field ripple is 127 exhaustive literals, not a
+   `..Default::default()` verification.** The `triangle_materials` doc comment
+   ("every existing mesh and test literal predates the field, so
+   `..Default::default()` keeps them valid") is MISLEADING: the real literals
+   were updated EXHAUSTIVELY when that field landed. A scan of every
+   `MeshData { … }` literal finds **176 total, 127 exhaustive** (all six
+   current fields listed, no `..` spread) across **7 crates** (umber-cli,
+   umber-mesh, umber-paint, umber-gpu, umber-app, umber-core, umber-bake);
+   only 20 use `..Default::default()`. Adding `secondary_uvs` breaks all 127.
+   Most are test helpers (mechanical `secondary_uvs: Vec::new()`), but the
+   PRODUCTION literals need correct values: `submesh_for_material` (lib.rs:86)
+   must clone `secondary_uvs` (the full vertex arrays ride along, so a
+   full-length secondary set stays consistent), and `filter_mesh_for_triangles`
+   depends on its vertex handling. That is a sprawling, careful change, not a
+   mechanical one.
+
+2. **MeshParts is not a ripple-avoiding sidecar.** `MeshParts`
+   (geometry_mask.rs:29) is RUNTIME-ONLY (not serialized; zero persistence
+   references). It cannot hold secondary UVs that must survive project
+   save/load. So the "stash it in a sidecar" escape does not exist: persisted
+   secondary UVs need either the MeshData field (127-literal cost) or a new
+   persisted structure (new serialization + brief, more work).
+
+**G1 is therefore a design-heavy, sprawling kill, not bounded.** It needs a
+dedicated cycle with a scope decision:
+
+- **Path A (TC-faithful):** MeshData field + 127 literal updates (careful on
+  the production literals) + gltf reader loop + validation + cap + tests +
+  7-crate battery. Large but clean; secondary UVs ride the mesh through
+  transforms (UDIM tiling, submesh filtering) for free.
+- **Path B (avoid the ripple):** a new project-level persisted structure for
+  secondary UVs keyed by mesh, leaving MeshData untouched. Smaller compile
+  ripple, but new serialization, a mesh-identity design question, and the
+  secondary UVs would NOT ride through mesh transforms.
+
+**Recommendation:** Path A as a dedicated kill on a fresh cycle — the MeshData
+field is the right home and the 127 updates are mostly mechanical test
+additions. Path B only if the ripple is judged unacceptable. **Neither is
+forced at 15.9M session tokens:** a half-landed 127-literal, 7-crate change
+is worse than a clean deferred brief.
+
+**Status:** briefed + scope-corrected. G1 stays a real gap (`gltf.rs:268`
+drops secondary TEXCOORD sets — real data loss for game-ready multi-UV
+assets). Ready for a dedicated cycle; default Path A on a fresh session
+absent a Bessa ruling toward Path B.
