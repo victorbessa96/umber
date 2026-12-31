@@ -165,3 +165,63 @@ These stay queued from `2026-12-15-texturecraft-blender-absorption.md`:
 - Parity-check and research items are dragon-side (lighter process: no claw
   ceremony, single batch commit, no battery); behavior-changing work keeps
   full ceremony. Do not downgrade a behavior-changing task to lighter process.
+
+## Verdict corrections (2026-12-30, deep scoping after F1 landed)
+
+Deeper repo scoping refined four candidates after F1. These corrections
+supersede the surface-triage rows above.
+
+- **F2 / N10 (bake-set multi-select + unit preservation) → ALREADY-HAVE /
+  N-A. No kill.** Umber's batch bake edit already exists via R-D1 bake
+  groups: `BakeGroupCarry` (`crates/umber-core/src/project.rs:380`) is a named
+  set of texture sets sharing ONE `BakeSettingsBlock`, and `bakes_panel.rs`
+  `settings_for`/`write_settings` route an edit to the group block so every
+  member sees it. Preservation-on-switch already exists:
+  `set_settings_focus` (bakes_panel.rs:1862) commits the old focus, loads the
+  new set's stored block, and only adopts the current sliders for a set with
+  no block yet. TC's unit/mode-preservation fixes have NO anchor in Umber:
+  there is no bake-unit system (`ground_plane_max_distance` is a world-unit
+  f32, bakes_panel.rs:723; no unit enum/switch) and a mode change does not
+  reset output dimensions. Porting TC's BakeFields module would mean building
+  a bake-unit feature Umber does not have: scope creep, not absorption.
+
+- **F4 / N7 (dropped-image → Import Resources) → model mismatch; product
+  decision, no forced kill.** Umber's drop routing is deliberately
+  per-importer: `load_dropped_mesh` (main.rs:3646, filtered by
+  `empty_state::is_mesh_file`, empty_state.rs:211, whose own test asserts
+  `.png`/`.exr` are NOT meshes), plus `mesh_map_import.rs:696` (`.png` mesh
+  maps), `psd_import.rs:1219`, `spp_import.rs:136`. There is no general
+  "Import Resources" image queue to route an unmatched drop into: Umber's
+  import surface is mesh-map/PSD/SPP sections, and image assets enter through
+  typed lanes (stencil, brush `.stamp.png` sidecar, environment via `env.rs`,
+  graph `image_asset` param). TC's unified drop→import window is an
+  architectural difference, not missing wiring. A "drop any image → asset
+  queue" kill would build a general image-import feature. Surfaced to Bessa
+  as a product decision.
+
+- **F5 / N1 (autosave multi-copy recovery) → real gap but a PRODUCT
+  DECISION.** Umber has a clean, audited single-snapshot recovery (C2-3):
+  `recovery.rs` `snapshot_dir`/`RecoveryMeta` (source_project + mesh +
+  written_unix provenance already recorded)/`pending`/`discard` + the
+  ask-once `recovery_prompt`. TC's multi-copy list + per-copy open/discard +
+  newer-copy offer is a genuine robustness feature but changes established
+  audited behaviour (single-snapshot ask-once). How much crash-safety history
+  Umber keeps is a product choice, not pure absorption. Surfaced for Bessa's
+  ruling before building.
+
+- **G1 / N4 (glTF secondary-UV fidelity) → real gap, clean anchor, bounded
+  additive kill. Design brief issued (next kill):**
+  `docs/loop/briefs/2026-12-30-g1-gltf-secondary-uv.md`. Confirmed:
+  `gltf.rs:268` reads `read_tex_coords(0)` only; secondary TEXCOORD sets are
+  silently dropped (real data loss for game-ready multi-UV assets). The fix
+  follows the proven `triangle_materials` precedent (`MeshData` derives
+  `Default`, lib.rs:67; that field's doc states literals use
+  `..Default::default()` to stay valid): add `#[serde(default)] secondary_uvs`,
+  the glTF reader fills it, bake/export stay on layout 0, report the layout
+  count. Ripple is mechanical: verify the 42 `MeshData {` sites (30 files) use
+  the Default spread. Low-stakes (additive, not irreversible).
+
+**Net:** wave F shrinks honestly. F1 landed; F2/F4 close as ALREADY-HAVE /
+N-A with evidence (no forced kills); F5 is a product decision (Bessa); G1 is
+the next briefed pure-absorption kill. Waves G/H otherwise stand (G2 shortcut
+recording, G3 background open, H1 GPU ORM export, H2 release engineering).
