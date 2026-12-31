@@ -14,10 +14,13 @@ default `Both` = the byte-identical pre-kill `delta.x + delta.y` dolly), the
 `zoom_axis_delta` seam in the `CameraOp::Zoom` branch, and the Settings ▸
 Navigation axis row (en-US + pt-BR parity). Battery green: clippy `-D
 warnings` clean, umber-app 326 lib + 961 bin + integration targets, 0 failed,
-scorecard 3,405→3,408. NEXT: F2 bake-set multi-select + unit preservation,
-F5 autosave multi-copy recovery, G1 glTF secondary-UV fidelity (design brief
-owed — adds a field to the core `MeshData` type). Dogfood lane still paused
-(step 4 GUI-paint env-blocked); centralhost offline (Bessa-side).
+scorecard 3,405→3,408. **PROGRAM COMPLETE (queue 666, 2026-12-31):** F1 was
+the only real bounded kill; the deeply-scoped candidates are evidence-backed
+six-for-six — F2/G2 ALREADY-HAVE, G1 N/A (premise collapse, `1df4c3a1`: mesh
+re-imported not persisted, glTF export TEXCOORD_0-only, nothing consumes
+secondary UVs; do NOT re-attempt Path A/B), F4/F5 product decisions, G3/H1/H2
+marginal-or-feature. Dogfood lane still paused (step 4 GUI-paint env-blocked);
+centralhost offline (Bessa-side).
 
 **Updated 2026-11-29:** pt-BR visibility implementation `cd9dac29` is committed and pushed to origin/master. Real-font RED `[[209.0 50.0] - [264.3 68.0]]` is now GREEN with Inverter wrapped fully onto the next line. Rendered real-font after-OCR shows full `Mostrar todos`, `Ocultar todos`, and `Inverter`. Full app 944/944 plus every integration target zero failures, strict app clippy clean, scorecard 3,376. Independent review `deleg_48120f1e` returned SHIP with zero findings. Targeted CI `46336472702` completed SUCCESS on Ubuntu and Windows; the new regression executed and passed on each platform. Final CI-evidence docs and origin read-back are the only remaining closeout steps. WinInk, desktop/pen checks, sampled-4K hardware measurement, rendering upgrades, and product decisions remain gated.
 
